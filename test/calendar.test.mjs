@@ -91,6 +91,25 @@ test('a create whose answer was lost is not made again by the next run', async (
   assert.equal(cal.events.length, 1);
 });
 
+test('a view read before a write that failed is read again', async () => {
+  const { cal, calendar } = open({ loseCreate: 1 });
+  const day = { start: '2026-12-05T00:00', end: '2026-12-06T00:00' };
+  assert.deepEqual(await calendar.view(day), []);
+  await assert.rejects(calendar.ensure('example/dinner', dinner), /The request timed out/);
+  // It was made all the same, and the view of its day has to show it.
+  assert.deepEqual((await calendar.view(day)).map(e => e.key), ['example/dinner']);
+  assert.equal(named(cal, 'get-calendar-view').length, 2);
+});
+
+test('an entry that was deleted is made again: what must stay out is for the job to remember', async () => {
+  const { cal, calendar } = open();
+  await calendar.ensure('example/dinner', dinner);
+  cal.events.splice(0, 1);
+  const again = await calendar.ensure('example/dinner', dinner);
+  assert.deepEqual([again.status, again.id], ['created', 'ev-2']);
+  assert.equal(cal.events.length, 1);
+});
+
 test('a second create for the same key gives the first entry back, even when the key is not found yet', async () => {
   // The first create is under way, or the filter lags: the lookup is blind.
   const { cal, calendar } = open({ blindKeys: true });
@@ -240,6 +259,19 @@ test('a key is plain text of limited length; anything else is refused before the
   assert.throws(() => calendar.list('no good'), /not a calendar key/);
   assert.equal(cal.calls.length, 0);
   assert.equal((await calendar.ensure(`ok.Key_1:${'a'.repeat(180)}/x@y-z`, dinner)).status, 'created');
+});
+
+test("a key is told apart to the letter, although the calendar's filter ignores case", async () => {
+  const keyed = value => ({ singleValueExtendedProperties: [{ id: KEY_PROPERTY, value }] });
+  const { cal, calendar } = open({ events: [{ ...dinner, subject: 'Another dinner', ...keyed('Example/Dinner') }] });
+  assert.equal(await calendar.find('example/dinner'), null);
+  assert.deepEqual((await calendar.list('example/')).map(e => e.key), []);
+  assert.deepEqual((await calendar.list('Example/')).map(e => e.key), ['Example/Dinner']);
+  const made = await calendar.ensure('example/dinner', dinner);
+  assert.equal(made.status, 'created');
+  assert.deepEqual(cal.events.map(e => e.singleValueExtendedProperties.at(-1).value), ['Example/Dinner', 'example/dinner']);
+  // Cancelling the one must not reach the other.
+  assert.equal((await calendar.cancel('EXAMPLE/DINNER')).status, 'gone');
 });
 
 test('two entries with one key: the earlier is taken and the log says so', async () => {

@@ -12,10 +12,16 @@
 // transactionId made from the key, so a create that is repeated while the
 // first is still under way gives the one entry back instead of a second.
 //
-// A key stands for one entry, for good. An entry the owner deleted is not
-// made again under its key: what Graph does with a transactionId whose entry
-// is gone is not written down anywhere. A job that wants a new entry for the
-// same thing gives it a new key.
+// The transactionId guards a create only while its entry stands. Once the
+// owner has deleted the entry, Graph makes a new one for the same
+// transactionId (measured in December 2026; its documentation does not say),
+// so ensure() brings back what he removed unless the job remembers that it
+// made it. A job that must not do that keeps the key in ctx.state.
+//
+// Graph compares the value of a named property without regard to case: asked
+// for "dinner/a" it also answers with the entry keyed "Dinner/A" (measured as
+// well). A key is told apart to the letter, so every answer is checked again
+// here.
 //
 // Everything goes through the calendar gateway, as goose's own calls do, so
 // an entry with attendees still waits for the owner where the policy says so.
@@ -139,7 +145,10 @@ export function jobCalendar(client, { zone = 'Europe/Zurich', log = () => {} } =
 
   /** The entry that carries `key`, or null. Found wherever the owner moved it. */
   async function find(key, { select = SELECT } = {}) {
-    const hits = (await byProperty(`ep/value eq '${checked(key)}'`, select)).sort((a, b) => wall(a.start).localeCompare(wall(b.start)));
+    const hits = (await byProperty(`ep/value eq '${checked(key)}'`, select))
+      // The filter ignores case; a key does not.
+      .filter(e => e.key === key)
+      .sort((a, b) => wall(a.start).localeCompare(wall(b.start)));
     // Never made by this module; a copy the owner made by hand carries the key too.
     if (hits.length > 1) log(`calendar: ${hits.length} entries carry ${key}; the first is taken`);
     return hits[0] ?? null;
@@ -176,9 +185,15 @@ export function jobCalendar(client, { zone = 'Europe/Zurich', log = () => {} } =
 
   /** Calls a tool that writes. Resolves with { held, request } or { held: false, text }. */
   async function write(tool, args) {
-    const answer = await client.call(tool, args);
+    let answer;
+    try {
+      answer = await client.call(tool, args);
+    } finally {
+      // Also when the call failed: a create whose answer was lost has changed
+      // the calendar all the same, and a view read before it no longer holds.
+      views.clear();
+    }
     if (answer.isError) throw new Error(`${tool}: ${answer.text.slice(0, 300)}`);
-    views.clear();
     const held = HELD.exec(answer.text);
     return held ? { held: true, request: held[1] } : { held: false, text: answer.text };
   }
@@ -189,7 +204,8 @@ export function jobCalendar(client, { zone = 'Europe/Zurich', log = () => {} } =
 
     /** The entries whose key starts with `prefix`: all a job ever made, to follow what became of them. */
     list(prefix, { select = SELECT } = {}) {
-      return byProperty(`startswith(ep/value, '${checked(prefix)}')`, select);
+      // The filter ignores case; a key does not.
+      return byProperty(`startswith(ep/value, '${checked(prefix)}')`, select).then(found => found.filter(e => e.key?.startsWith(prefix)));
     },
 
     /**

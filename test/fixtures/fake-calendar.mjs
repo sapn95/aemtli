@@ -7,9 +7,11 @@
 //   with $skip and goes back in as `skiptoken`.
 // - Times come back in UTC unless `timezone` asks for the zone.
 // - A named property is only in an answer that expands it, and a list can be
-//   filtered by its value (eq and startswith, the two Graph documents).
+//   filtered by its value (eq and startswith, the two Graph documents). The
+//   filter compares without regard to case, as Graph's does.
 // - A create with a transactionId that an entry already has gives that entry
-//   back and makes nothing.
+//   back and makes nothing. Once that entry is gone, the same transactionId
+//   makes a new one, as Graph does.
 //
 // It keeps one time zone: every start and end is wall time there.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -121,8 +123,8 @@ export function fakeCalendar({ events = [], pageSize = 1000, file, loseCreate = 
       if (a.filter !== undefined) {
         const [, id, exact, prefix] = FILTER.exec(a.filter) ?? [];
         if (!id) throw new Error(`BadRequest: the fake does not know this filter: ${a.filter}`);
-        const value = e => e.singleValueExtendedProperties?.find(p => p.id === id)?.value;
-        list = blindKeys ? [] : list.filter(e => (exact !== undefined ? value(e) === exact : value(e)?.startsWith(prefix)));
+        const value = e => e.singleValueExtendedProperties?.find(p => p.id === id)?.value?.toLowerCase();
+        list = blindKeys ? [] : list.filter(e => (exact !== undefined ? value(e) === exact.toLowerCase() : value(e)?.startsWith(prefix.toLowerCase())));
       }
       return page([...list].sort(byStart), a, '/me/events');
     },
