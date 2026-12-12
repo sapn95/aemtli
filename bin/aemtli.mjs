@@ -13,6 +13,7 @@ import { startModelProxy } from '../src/proxy/model-proxy.mjs';
 import { startGateway } from '../src/gateway/server.mjs';
 import { createKanban, kanbanTools } from '../src/mcp/kanban.mjs';
 import { createRecipes, recipeTools } from '../src/mcp/recipes.mjs';
+import { createFixes, fixTools } from '../src/mcp/fixes.mjs';
 import { createGitHub, githubTools } from '../src/mcp/github.mjs';
 import { createAppAuth } from '../src/mcp/github-app.mjs';
 import { createTransport, transportTools } from '../src/mcp/transport.mjs';
@@ -112,6 +113,7 @@ const USAGE = `ämtli ${version}
   aemtli mcp-gateway                           serve one MCP server to the agents, holding calls for approval
   aemtli mcp-kanban                            the kanban board as an MCP server on stdio, for a gateway
   aemtli mcp-recipes                           the chores in git as an MCP server on stdio, for a gateway
+  aemtli mcp-fixes                             fixes to the cluster's manifests in git as an MCP server on stdio, for a gateway
   aemtli mcp-github                            the owner's repositories as an MCP server on stdio, for a gateway
   aemtli mcp-transport                         Swiss public transport timetables as an MCP server on stdio, for a gateway
   aemtli mcp-cluster                           the cluster's health and a few handgrips as an MCP server on stdio, for a gateway
@@ -399,6 +401,44 @@ async function mcpRecipes() {
 }
 
 /**
+ * `aemtli mcp-fixes`: the cluster's manifests in the GitOps repository as
+ * MCP tools on stdio, so a chore can read them, propose a fix as a pull
+ * request, and merge the few fixes that need no person. A gateway runs it;
+ * stdout is the protocol, so nothing else may go there.
+ */
+async function mcpFixes() {
+  let fixes;
+  try {
+    const repo = required('FIXES_REPO');
+    // A fine-grained token in a file, or the GitHub App's token narrowed to
+    // this repository and to what a fix needs: the files and pull requests
+    // to write, the checks to read.
+    let token;
+    if (env.FIXES_TOKEN_FILE) {
+      token = readFileSync(env.FIXES_TOKEN_FILE, 'utf8').trim();
+    } else {
+      const [owner, name] = repo.split('/');
+      const auth = appAuth(owner);
+      token = () => auth({ repositories: [name], permissions: { contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read' } });
+    }
+    fixes = createFixes({
+      repo,
+      path: required('FIXES_PATH'),
+      base: env.FIXES_BRANCH || 'main',
+      folders: env.FIXES_FOLDERS,
+      freeFolders: env.FIXES_FREE_FOLDERS,
+      maxPerDay: env.FIXES_MAX_PER_DAY,
+      maxOpen: env.FIXES_MAX_OPEN,
+      token,
+      api: env.GITHUB_API || undefined,
+    });
+  } catch (err) {
+    stop(err.message);
+  }
+  await serveStdio({ name: 'aemtli-fixes', version, tools: fixTools(fixes) });
+}
+
+/**
  * The GitHub App's installation tokens for `owner`: GITHUB_APP_ID and the
  * private key in GITHUB_APP_KEY_FILE.
  */
@@ -471,6 +511,7 @@ else if (command === 'model-proxy') await modelProxy();
 else if (command === 'mcp-gateway') await mcpGateway();
 else if (command === 'mcp-kanban') await mcpKanban();
 else if (command === 'mcp-recipes') await mcpRecipes();
+else if (command === 'mcp-fixes') await mcpFixes();
 else if (command === 'mcp-github') await mcpGitHub();
 else if (command === 'mcp-transport') await mcpTransport();
 else if (command === 'mcp-cluster') await mcpCluster();

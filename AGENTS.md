@@ -60,7 +60,7 @@ base `ref=` in homelab-gitops.
 
 | Path | What |
 | --- | --- |
-| `bin/aemtli.mjs` | The command: `web`, `run`, `job`, `model-proxy`, `mcp-gateway`, and the MCP servers (`mcp-kanban`, `mcp-recipes`, `mcp-github`, `mcp-transport`, `mcp-cluster`) |
+| `bin/aemtli.mjs` | The command: `web`, `run`, `job`, `model-proxy`, `mcp-gateway`, and the MCP servers (`mcp-kanban`, `mcp-recipes`, `mcp-github`, `mcp-transport`, `mcp-cluster`, `mcp-fixes`) |
 | `src/web/` | The UI server, pages, chat broker, approvals client, Web Push (`webpush.mjs`) and the notify fan-out and port (`notify.mjs`) |
 | `src/gateway/` | The MCP gateway: policy, held calls, the admin port for the UI |
 | `src/mcp/` | The MCP servers, each a create function and a tools list served by `stdio.mjs` |
