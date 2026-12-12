@@ -554,8 +554,11 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       for (let i = 0; i < some.length; i += READ_AT_ONCE) {
         await Promise.all(some.slice(i, i + READ_AT_ONCE).map(async file => {
           let read;
+          let size = 0;
           try {
-            read = readDocuments(await textOf(file, file.path));
+            const text = await textOf(file, file.path);
+            size = Buffer.byteLength(text);
+            read = readDocuments(text);
             if (read.error) read.error = `it does not parse: ${read.error}`;
           } catch (err) {
             if (err.status !== 400 && err.status !== 409) throw err;
@@ -572,7 +575,12 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
           const held = (freeIn.includes(where) ? null : `${where} is not one of FIXES_FREE_FOLDERS, where values are raised`)
             ?? whyNotAManifest(file.path)
             ?? (docs.length > 1 ? `the file holds ${docs.length} documents that are ${brief(kind)} ${brief(name)}, and a raise tells them apart by kind and name alone` : null);
-          found.push(...docs.map(doc => (held ? { path: file.path, ...doc, knobs: doc.knobs.map(knob => ({ ...knob, upTo: null })), held } : { path: file.path, ...doc })));
+          // Nor is a raise whose longer number would take the file past the
+          // size ämtli reads.
+          const fits = knob => knob.upTo === null || size - Buffer.byteLength(String(knob.value)) + Buffer.byteLength(String(knob.upTo)) <= MAX_BYTES;
+          found.push(...docs.map(doc => (held
+            ? { path: file.path, ...doc, knobs: doc.knobs.map(knob => ({ ...knob, upTo: null })), held }
+            : { path: file.path, ...doc, knobs: doc.knobs.map(knob => (fits(knob) ? knob : { ...knob, upTo: null })) })));
         }));
       }
       const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.index - b.index);
@@ -675,8 +683,9 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
      * why, detail }`. The first of these that holds is the one told: moved,
      * red (a check failed, which is said at once, or all are in and none
      * passed), pending (a check is still to come), not-clean,
-     * not-free-folder, not-harmless, limit, and then moved or not-clean
-     * again for a pull request or a branch that changed while it was judged.
+     * not-free-folder, not-harmless, limit, and then moved, not-clean, red
+     * or pending again for a pull request, a branch or a check that changed
+     * while it was judged.
      * So not-free-folder, not-harmless and limit are only ever said of a pull
      * request whose checks are green.
      */
@@ -698,18 +707,23 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       const no = (why, detail) => ({ merged: false, why, detail });
       if (pr.head.sha !== sha) return no('moved', `#${number} moved: its head is ${pr.head.sha} now, and the merge was asked for ${sha}.`);
 
-      // A check that failed is told at once: nothing that is still to come
-      // turns it green, so the caller need not wait for the rest.
-      const checks = await readChecks(call, r, sha);
-      if (checks.red.length) return no('red', told(notGreen({ ...checks, complete: true }, sha)));
-      // While a check is still to come the answer is "pending", whatever else
-      // is known: the caller asks again, and a person is only ever asked about
-      // a pull request whose checks are green.
-      if (!checks.complete || checks.pending.length || !checks.ran) return no('pending', told(notGreen(checks, sha)));
-      // Every check is in and none failed. If none passed either, every one
-      // was skipped: nothing tested the commit, and waiting does not change it.
-      const untested = notGreen(checks, sha);
-      if (untested) return no('red', told(untested));
+      // What the checks on the head say against a merge, or null.
+      const checksRefuse = async () => {
+        const checks = await readChecks(call, r, sha);
+        // A check that failed is told at once: nothing that is still to come
+        // turns it green, so the caller need not wait for the rest.
+        if (checks.red.length) return no('red', told(notGreen({ ...checks, complete: true }, sha)));
+        // While a check is still to come the answer is "pending", whatever
+        // else is known: the caller asks again, and a person is only ever
+        // asked about a pull request whose checks are green.
+        if (!checks.complete || checks.pending.length || !checks.ran) return no('pending', told(notGreen(checks, sha)));
+        // Every check is in and none failed. If none passed either, every one
+        // was skipped: nothing tested the commit, and waiting does not change it.
+        const untested = notGreen(checks, sha);
+        return untested ? no('red', told(untested)) : null;
+      };
+      const refused = await checksRefuse();
+      if (refused) return refused;
 
       // GitHub works out whether a pull request can be merged when it is
       // asked, and its answer trails the checks by a moment. So an answer
@@ -757,9 +771,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       if (limit) return no('limit', limit);
 
       // GitHub's merge holds the head to `sha`, but not the branch the pull
-      // request goes into, nor its text, nor what that branch holds. So the
-      // last look at all three comes just before the merge, and what is left
-      // open is the moment between it and GitHub's merge.
+      // request goes into, nor its text, nor what that branch holds, nor
+      // every check. So the last look at all four comes just before the
+      // merge, and what is left open is the moment between it and GitHub's
+      // merge.
       pr = await call('GET', where);
       const still = marker(pr.body);
       if (pr.state !== 'open' || pr.head?.sha !== sha || pr.base?.ref !== base || still?.key !== found.key || still?.revertOf !== found.revertOf) {
@@ -768,6 +783,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       const last = await tip();
       const late = last.sha === onto.sha ? null : await staleIn(last);
       if (late) return no('not-clean', `${base} changed ${brief(late.path)} while #${number} was being judged, so the fix has to be written again.`);
+      // A check can fail, or run again, on the same commit while it is
+      // judged. GitHub's merge holds only to the checks its rules require.
+      const rechecked = await checksRefuse();
+      if (rechecked) return rechecked;
       let done;
       try {
         done = await call('PUT', `${where}/merge`, { sha, merge_method: 'rebase' });
@@ -861,8 +880,9 @@ const text = description => ({ type: 'string', description });
 
 /** The tools, for an MCP server. */
 export function fixTools(fixes) {
-  const read = { readOnlyHint: true, openWorldHint: false };
-  const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+  // Every tool but fixes_folders reads or writes GitHub, outside the server.
+  const read = { readOnlyHint: true, openWorldHint: true };
+  const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
   const folder = text('A folder under the manifests folder, as fixes_folders names it, e.g. "podinfo".');
   const path = text('A manifest by its path under the manifests folder, e.g. "podinfo/deployment.yaml".');
   const words = {
@@ -875,7 +895,8 @@ export function fixTools(fixes) {
       name: 'fixes_folders',
       description: 'The folders this server works in: "propose" where a fix as whole files may be proposed, "free" where a value may be raised and merged without a person.',
       inputSchema: obj({}),
-      annotations: read,
+      // The two lists are the server's own settings: no call leaves it.
+      annotations: { readOnlyHint: true, openWorldHint: false },
       run: () => fixes.folders(),
     },
     {

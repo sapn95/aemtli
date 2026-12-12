@@ -735,10 +735,11 @@ itself:
   every one was read. GitHub calls the pull request clean, and the branch
   has not changed a file of the fix since the fix was written. Every file
   is a manifest in one free folder, at a path the tools would take as well,
-  and the judge below calls the whole change harmless. The pull request and
-  the branch are read once more just before the merge: GitHub holds the
-  merge to its head, but not to the branch it goes into, to the line under
-  the fix, or to what that branch holds.
+  and the judge below calls the whole change harmless. The pull request,
+  the branch and the checks are read once more just before the merge:
+  GitHub holds the merge to its head, but not to the branch it goes into,
+  to the line under the fix, to what that branch holds, or to a check its
+  rules do not require.
 - The words of the caller are data. `problem` and `why` stand in the pull
   request inside a fence, where GitHub shows them letter for letter, and
   `why` under a line that says it is ämtli's own reasoning and that no
@@ -757,7 +758,9 @@ in a LimitRange, and a request without its limit in view waits for a person.
 So a free folder holds each of its workloads whole: a patch elsewhere that
 sets the same value, such as a kustomize overlay, makes the raised value not
 the one that counts, and a request raised beside its limit can end above
-the limit the patch sets.
+the limit the patch sets. Nor does a free folder copy a value of a workload
+into another field (kustomize `replacements`): the judge sees the value it
+raises, not the field that follows it.
 
 | Value | Cap |
 | --- | --- |
@@ -789,7 +792,8 @@ merge key or a YAML directive, a value inside `{ ... }` or `[ ... ]`, a
 `kustomization.yaml` and a Helm values file. `fixes_find` lists these
 values for the documents of one kind and name, each with the container it
 belongs to and how far a raise would take it (`upTo`, in the value's own
-unit, `null` when not at all). A document `fixes_raise` cannot change at
+unit, `null` when not at all, also when the longer number would take the
+file past 64 KB). A document `fixes_raise` cannot change at
 all, in a folder where values are not raised, in a file the judge does not
 rule on or as one of two documents of one kind and name in a file, has
 `null` everywhere and says why in `held`.
@@ -810,8 +814,8 @@ detail }` with the first of these that holds:
 | `why` | |
 | --- | --- |
 | `moved` | the head is not the commit the caller named, or the pull request (where it goes, the line under the fix) changed while it was judged |
-| `red` | a check failed, which is told at once, or all are in and none passed |
-| `pending` | a check is still to come, none has reported yet, or not all could be read |
+| `red` | a check failed, which is told at once, or all are in and none passed, also when that came about while the fix was judged |
+| `pending` | a check is still to come, none has reported yet, or not all could be read, also when a check began again while the fix was judged |
 | `not-clean` | GitHub does not call it clean (a draft, a conflict, behind its base), or the branch changed a file of the fix since it was written, also while it was judged |
 | `not-free-folder` | a file lies outside `FIXES_FREE_FOLDERS`, or at a path the tools would not take (a name that begins with a dot, a file that does not end in `.yaml` or `.yml`), or the files lie in more than one folder |
 | `not-harmless` | the judge's reasons, a description without the line that names the fix's problem, or more than one commit, which is said before the folder is looked at |
@@ -828,15 +832,17 @@ merged fix whoever merged it, a revert too, and no second one for the same
 problem within a day. The counts are read from GitHub before each write, so
 the server takes its writes one after another. That holds within one
 process, and a gateway starts a process for each session, so run this
-server's gateway with `GATEWAY_MAX_SESSIONS=1`.
+server's gateway with `GATEWAY_MAX_SESSIONS=1`. A merge the process made
+counts at once, also before GitHub lists it. The next process starts from
+what GitHub lists.
 
 When GitHub's answer to a new pull request does not come (a timeout, a
 gateway in between that gave up), the server asks for the pull request by
 its branch. If that gets no answer either, the branch stays and the call
 fails: deleting the branch would close a pull request that may be there.
 A merge whose answer does not come is read back the same way. Without an
-answer to that either, it counts as done until the pull request is seen
-open again.
+answer to that either, it counts as done in this process until the pull
+request is seen open again.
 
 `fixes_revert` takes a merged fix back: a pull request that puts every file
 it changed back to what it was, if the branch still holds exactly what the
@@ -1011,7 +1017,8 @@ how long running tools get to finish when the pod is stopped.
 `GATEWAY_MAX_SESSIONS` (8) is how many sessions it serves at once, each
 with a server process of its own. A new session past that closes the
 oldest once the calls running in it are done, and starts when that process
-has ended. The fixes server wants 1. Every other variable passes through to
+has ended. Sessions asked for at once are made one after the other. The
+fixes server wants 1. Every other variable passes through to
 the MCP server, which is how it gets its credentials.
 
 `aemtli mcp-kanban`: `KANBAN_URL` (the byge board inside the cluster, e.g.

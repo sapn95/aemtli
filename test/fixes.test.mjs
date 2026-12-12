@@ -1023,6 +1023,29 @@ test('main is read once more before the merge: a file of the fix changed there s
   assert.equal(github.text('README.md', 'main'), '# gitops, again\n');
 });
 
+test('the checks are read once more before the merge: one that failed or began again meanwhile stops it', async () => {
+  for (const [run, why, said] of [
+    [{ name: 'late', conclusion: 'failure' }, 'red', /failed: late \(failure\)\.$/],
+    [{ name: 'late', status: 'in_progress', conclusion: null }, 'pending', /are still running: late/],
+  ]) {
+    let head = null;
+    let reads = 0;
+    const ctx = wrapped(async (github, url, init) => {
+      // The second read of the fix's checks is the last look: the check changes just before it.
+      if (head && isCall(url, init, 'GET', new RegExp(`/commits/${head}/check-runs$`)) && ++reads === 2) github.check(head, run);
+      return github.fetchImpl(url, init);
+    });
+    const fix = await raiseOne(ctx.fixes);
+    ctx.github.check(fix.sha);
+    head = fix.sha;
+    const answer = await ctx.fixes.merge({ number: fix.number, sha: fix.sha });
+    notMerged(answer, why, said);
+    assert.equal(reads, 2);
+    assert.equal(ctx.github.pull(fix.number).state, 'open');
+    assert.equal(ctx.github.branches.get('main'), ctx.main);
+  }
+});
+
 test('a pull request whose line under the fix changed while it was judged is not merged', async () => {
   for (const [i, edit] of [body => body.replace(mark('podinfo/oom'), mark('other/key')), body => body.replace(mark('podinfo/oom'), mark('podinfo/oom', 7)), body => body.replace(mark('podinfo/oom'), '')].entries()) {
     let looks = 0;
@@ -1139,9 +1162,18 @@ test('a raise that would make a manifest larger than ämtli reads is not opened'
   const from = github.calls().length;
   await refused(fixes.raise({ ...WORDS, key: 'big/oom', changes: [change({ path: 'podinfo/big.yaml', name: 'big' })] }), 400, /^podinfo\/big\.yaml would be 65537 bytes after the raise, and a manifest here is at most 65536$/);
   assert.deepEqual(writes(github, from), []);
+  // fixes_find does not offer what would not fit, and offers what keeps the length.
+  const [doc] = (await fixes.find({ folder: 'podinfo', kind: 'Deployment', name: 'big' })).found;
+  const knob = at => doc.knobs.find(k => k.at === at);
+  assert.equal(knob(`${APP}.resources.limits.memory`).upTo, null);
+  assert.equal(knob(`${APP}.livenessProbe.timeoutSeconds`).upTo, '2');
   // A raise that keeps the length fits, at the limit itself.
   const fix = await fixes.raise({ ...WORDS, key: 'big/slow', changes: [change({ path: 'podinfo/big.yaml', name: 'big', at: `${APP}.livenessProbe.timeoutSeconds`, to: '2' })] });
   assert.equal(Buffer.byteLength(github.text('apps/podinfo/big.yaml', fix.branch)), 64 * 1024);
+  // The same file a byte shorter has room for the longer number.
+  const roomy = setup({ files: { 'apps/podinfo/big.yaml': padded.replace('x\n', '\n') } });
+  const [shorter] = (await roomy.fixes.find({ folder: 'podinfo', kind: 'Deployment', name: 'big' })).found;
+  assert.equal(shorter.knobs.find(k => k.at === `${APP}.resources.limits.memory`).upTo, '128Mi');
 });
 
 test('a folder where values are not raised offers none to raise', async () => {
@@ -2325,7 +2357,8 @@ test('the tools: five that read, four that write, each with what it needs', () =
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object');
     assert.equal(tool.inputSchema.additionalProperties, false);
-    assert.equal(tool.annotations.openWorldHint, false);
+    // Only the folder list stays inside the server; every other tool reads or writes GitHub.
+    assert.equal(tool.annotations.openWorldHint, tool.name !== 'fixes_folders');
     assert.ok(tool.description.length > 20);
   }
   const required = Object.fromEntries(tools.map(t => [t.name, t.inputSchema.required]));
