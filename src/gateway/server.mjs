@@ -414,7 +414,7 @@ export async function startGateway(env = process.env, { version = '0', log = con
   const account = parseAccount(env.GATEWAY_ACCOUNT);
   const approvals = createApprovals({ dir: `${env.STATE_DIR ?? '/state'}/approvals` });
   // The server gets the gateway's environment minus the gateway's own settings.
-  const own = new Set(['MCP_COMMAND', 'POLICY_FILE', 'ADMIN_TOKEN_FILE', 'STATE_DIR', 'PORT', 'ADMIN_PORT', 'HOST', 'GATEWAY_ACCOUNT', 'GATEWAY_NAME']);
+  const own = new Set(['MCP_COMMAND', 'POLICY_FILE', 'ADMIN_TOKEN_FILE', 'STATE_DIR', 'PORT', 'ADMIN_PORT', 'HOST', 'GATEWAY_ACCOUNT', 'GATEWAY_NAME', 'STOP_GRACE_SECONDS']);
   const childEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !own.has(k)));
   const gateway = createGateway({ command, env: childEnv, policy, approvals, adminToken, account, version, log });
   const host = env.HOST ?? '0.0.0.0';

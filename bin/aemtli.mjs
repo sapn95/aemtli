@@ -23,6 +23,7 @@ import { createWebPush, loadVapidKey } from '../src/web/webpush.mjs';
 import { createNotify, startNotifyServer } from '../src/web/notify.mjs';
 import { createLogger, logFormat, gatewayName } from '../src/log.mjs';
 import { exitCodeFor, exitCodeForError } from '../src/run/exit.mjs';
+import { stopOnSignal, wantsStream, graceMs } from '../src/shutdown.mjs';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const env = process.env;
@@ -57,6 +58,15 @@ for (const event of ['uncaughtException', 'unhandledRejection']) {
 
 /** The run statuses that are not a failure of the run itself. */
 const DONE = new Set(['succeeded', 'degraded']);
+
+/** How long a server may take to finish its calls when told to stop. */
+function grace() {
+  try {
+    return graceMs(env);
+  } catch (err) {
+    return stop(err.message);
+  }
+}
 
 /**
  * Ends a run that threw instead of resolving with a record: with 2 when
@@ -240,9 +250,10 @@ async function web() {
     }).start();
   }
   // The jobs' way to push: they run in pods of their own (see notify.mjs).
+  let notifyServer = null;
   if (env.NOTIFY_PORT && !existsSync(required('NOTIFY_TOKEN_FILE'))) log(`no token at ${env.NOTIFY_TOKEN_FILE}: the notify port stays closed`);
   else if (env.NOTIFY_PORT) {
-    const notifyServer = await startNotifyServer({
+    notifyServer = await startNotifyServer({
       notify: push,
       origin: publicOrigin,
       token: readFileSync(required('NOTIFY_TOKEN_FILE'), 'utf8').trim(),
@@ -267,12 +278,14 @@ async function web() {
   }, { port: Number(env.PORT ?? 8080), host: env.HOST ?? '0.0.0.0' });
   const address = server.address();
   log(`ämtli ${version} on ${address.address}:${address.port}, auth ${authMode}, chat ${chats ? 'on' : 'off'}, web push ${webPush ? `on (${webPush.count()} devices)` : 'off'}, ntfy ${env.NTFY_URL ? 'on' : 'off'}`);
-  for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.on(signal, () => {
-      server.close(() => process.exit(0));
-      setTimeout(() => process.exit(0), 5000).unref();
-    });
-  }
+  // A page's event stream never ends by itself, so it is not waited for: the
+  // page connects to the next pod. A push a job is handing in is.
+  stopOnSignal({
+    servers: [{ server, counts: req => !wantsStream(req) }, ...(notifyServer ? [notifyServer] : [])],
+    graceMs: grace(),
+    close: () => chats?.close(),
+    log,
+  });
 }
 
 /** `aemtli model-proxy`: the one place the model key lives. */
@@ -280,7 +293,8 @@ async function modelProxy() {
   const server = await startModelProxy(env, log);
   const address = server.address();
   log(`model proxy on ${address.address}:${address.port} to ${env.MODEL_UPSTREAM ?? 'https://api.anthropic.com'}`);
-  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => server.close(() => process.exit(0)));
+  // An answer the model is still streaming is a call in flight.
+  stopOnSignal({ servers: [server], graceMs: grace(), log });
 }
 
 /** `aemtli job`: one job, exit 0 if it succeeded. */
@@ -323,19 +337,16 @@ async function job(args) {
 
 /** `aemtli mcp-gateway`: one MCP server, its credentials, and the approval gate. */
 async function mcpGateway() {
+  const said = log.child({ gateway: gatewayName(env) });
   let started;
   try {
-    started = await startGateway(env, { version, log: log.child({ gateway: gatewayName(env) }) });
+    started = await startGateway(env, { version, log: said });
   } catch (err) {
     stop(err.message);
   }
-  for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.on(signal, async () => {
-      await started.gateway.close();
-      for (const server of started.servers) server.close();
-      setTimeout(() => process.exit(0), 3000).unref();
-    });
-  }
+  // The server processes go after the calls they are answering, not before:
+  // a tool that was cut may have run or not, and nobody can tell which.
+  stopOnSignal({ servers: started.servers, graceMs: grace(), close: () => started.gateway.close(), log: said });
 }
 
 /**
