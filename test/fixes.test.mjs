@@ -1000,6 +1000,166 @@ test('a merge this server made counts before GitHub lists it', async () => {
   assert.equal((await fixes.merge({ number: next.number, sha: next.sha })).merged, true);
 });
 
+test('main is read once more before the merge: a file of the fix changed there stops it, another file does not', async () => {
+  let armed = null;
+  let looks = 0;
+  const ctx = wrapped(async (github, url, init) => {
+    // The second look at main in a merge is the last one: the change lands just before it.
+    if (armed && isCall(url, init, 'GET', /\/git\/ref\/heads\/main$/) && ++looks === 2) github.write('main', armed);
+    return github.fetchImpl(url, init);
+  }, { maxOpen: 9 });
+  const { github, fixes } = ctx;
+  const fix = await raiseOne(fixes);
+  github.check(fix.sha);
+  armed = { 'apps/podinfo/deployment.yaml': DEPLOY.replace('replicas: 1', 'replicas: 3') };
+  notMerged(await fixes.merge({ number: fix.number, sha: fix.sha }), 'not-clean', /^main changed apps\/podinfo\/deployment\.yaml while #41 was being judged, so the fix has to be written again\.$/);
+  assert.equal(github.pull(41).state, 'open');
+  // A change elsewhere on main in that moment is no reason to wait.
+  const other = await fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
+  github.check(other.sha);
+  looks = 0;
+  armed = { 'README.md': '# gitops, again\n' };
+  assert.equal((await fixes.merge({ number: other.number, sha: other.sha })).merged, true);
+  assert.equal(github.text('README.md', 'main'), '# gitops, again\n');
+});
+
+test('a pull request whose line under the fix changed while it was judged is not merged', async () => {
+  for (const [i, edit] of [body => body.replace(mark('podinfo/oom'), mark('other/key')), body => body.replace(mark('podinfo/oom'), mark('podinfo/oom', 7)), body => body.replace(mark('podinfo/oom'), '')].entries()) {
+    let looks = 0;
+    const ctx = wrapped(async (github, url, init) => {
+      const res = await github.fetchImpl(url, init);
+      if (isCall(url, init, 'GET', /\/pulls\/41$/) && ++looks === 1) github.pull(41).body = edit(github.pull(41).body);
+      return res;
+    });
+    const fix = await raiseOne(ctx.fixes);
+    ctx.github.check(fix.sha);
+    notMerged(await ctx.fixes.merge({ number: fix.number, sha: fix.sha }), 'moved', /^#41 changed while it was being judged\.$/, String(i));
+    assert.equal(ctx.github.branches.get('main'), ctx.main);
+  }
+});
+
+test('a fix that touches two folders is not merged, even when both are free', async () => {
+  const { github, fixes, main } = setup();
+  const fix = handFix(github, { 'apps/podinfo/deployment.yaml': RAISED, 'apps/media/deployment.yaml': deployment('media').replace('memory: 64Mi ', 'memory: 128Mi ') }, { head: `${PREFIX}two-folders` });
+  notMerged(await fixes.merge(fix), 'not-free-folder', /^#41 changes files in 2 folders \((?:media, podinfo|podinfo, media)\), and a fix stays in one\.$/);
+  assert.equal(github.branches.get('main'), main);
+});
+
+test('a merge whose answer is lost is read back, and counted however the answer went', async () => {
+  // GitHub merged, and its answer did not come.
+  let lose = 1;
+  const merged = wrapped(async (github, url, init) => {
+    const res = await github.fetchImpl(url, init);
+    if (lose > 0 && isCall(url, init, 'PUT', /\/pulls\/41\/merge$/)) {
+      lose -= 1;
+      return new Response('{"message":"Bad Gateway"}', { status: 502 });
+    }
+    return res;
+  }, { maxPerDay: 1, maxOpen: 9 });
+  const fix = await raiseOne(merged.fixes);
+  merged.github.check(fix.sha);
+  const done = await merged.fixes.merge({ number: fix.number, sha: fix.sha });
+  assert.deepEqual(done, { merged: true, number: 41, sha: merged.github.branches.get('main') });
+
+  // Neither the merge nor the look after it got through: the merge counts
+  // until the pull request is seen open again.
+  let blind = false;
+  let afterPut = false;
+  const unsure = wrapped(async (github, url, init) => {
+    if (blind && isCall(url, init, 'PUT', /\/pulls\/41\/merge$/)) {
+      blind = false;
+      afterPut = true;
+      throw new TypeError('fetch failed');
+    }
+    if (afterPut && isCall(url, init, 'GET', /\/pulls\/41$/)) {
+      afterPut = false;
+      throw new TypeError('fetch failed');
+    }
+    // The list of closed pull requests trails: it shows none.
+    if (isCall(url, init, 'GET', /\/pulls$/) && new URL(url).searchParams.get('state') === 'closed') return new Response('[]', { status: 200 });
+    return github.fetchImpl(url, init);
+  }, { maxPerDay: 1, maxOpen: 9 });
+  const first = await raiseOne(unsure.fixes);
+  const second = await unsure.fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
+  unsure.github.check(first.sha);
+  unsure.github.check(second.sha);
+  blind = true;
+  await assert.rejects(unsure.fixes.merge({ number: first.number, sha: first.sha }), /fetch failed/);
+  assert.equal(unsure.github.pull(first.number).state, 'open');
+  notMerged(await unsure.fixes.merge({ number: second.number, sha: second.sha }), 'limit', /^1 fix was merged in the last 24 hours \(#41\), and FIXES_MAX_PER_DAY is 1\.$/);
+  // Asked again, #41 is open: it was not merged, and the slot is its own again.
+  assert.equal((await unsure.fixes.merge({ number: first.number, sha: first.sha })).merged, true);
+  notMerged(await unsure.fixes.merge({ number: second.number, sha: second.sha }), 'limit', /\(#41\)/);
+});
+
+test('a fix found merged when it is asked for is counted, also by a server that did not merge it', async () => {
+  const ctx = setup({ maxPerDay: 1, maxOpen: 9 });
+  const fix = await raiseOne(ctx.fixes);
+  ctx.github.merge(ctx.github.pull(fix.number));
+  const other = await ctx.fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
+  ctx.github.check(other.sha);
+  // Another process, whose list of closed pull requests trails.
+  const fresh = createFixes({
+    repo: REPO,
+    path: 'apps',
+    folders: 'podinfo, backup',
+    freeFolders: 'podinfo,media',
+    maxPerDay: 1,
+    maxOpen: 9,
+    token: 'ghs-secret',
+    now: () => new Date('2026-11-02T10:05:00Z'),
+    pause: async () => {},
+    fetchImpl: async (url, init = {}) => (isCall(url, init, 'GET', /\/pulls$/) && new URL(url).searchParams.get('state') === 'closed'
+      ? new Response('[]', { status: 200 })
+      : ctx.github.fetchImpl(url, init)),
+  });
+  await refused(fresh.merge({ number: fix.number, sha: fix.sha }), 409, /is merged already/);
+  notMerged(await fresh.merge({ number: other.number, sha: other.sha }), 'limit', new RegExp(`\\(#${fix.number}\\)`));
+});
+
+test('an answer about checks that is not a list is an error, not an empty list', async () => {
+  for (const [path, answer, why] of [
+    [/\/check-runs$/, '{"total_count":1}', /GitHub's answer to .*\/check-runs is not a list/],
+    [/\/check-runs$/, '', /GitHub's answer to .*\/check-runs is not a list/],
+    [/\/status$/, '{"state":"success","total_count":0}', /GitHub's answer to the statuses of [0-9a-f]{40} is not a list/],
+  ]) {
+    const ctx = wrapped(async (github, url, init) => (isCall(url, init, 'GET', path) ? new Response(answer, { status: 200 }) : github.fetchImpl(url, init)));
+    const fix = await raiseOne(ctx.fixes);
+    ctx.github.status(fix.sha);
+    await refused(ctx.fixes.merge({ number: fix.number, sha: fix.sha }), 502, why);
+    assert.equal(ctx.github.branches.get('main'), ctx.main);
+  }
+});
+
+test('a raise that would make a manifest larger than ämtli reads is not opened', async () => {
+  const exact = deployment('big');
+  const padded = `${exact}#${'x'.repeat(64 * 1024 - Buffer.byteLength(exact) - 2)}\n`;
+  assert.equal(Buffer.byteLength(padded), 64 * 1024);
+  const { github, fixes } = setup({ files: { 'apps/podinfo/big.yaml': padded } });
+  const from = github.calls().length;
+  await refused(fixes.raise({ ...WORDS, key: 'big/oom', changes: [change({ path: 'podinfo/big.yaml', name: 'big' })] }), 400, /^podinfo\/big\.yaml would be 65537 bytes after the raise, and a manifest here is at most 65536$/);
+  assert.deepEqual(writes(github, from), []);
+  // A raise that keeps the length fits, at the limit itself.
+  const fix = await fixes.raise({ ...WORDS, key: 'big/slow', changes: [change({ path: 'podinfo/big.yaml', name: 'big', at: `${APP}.livenessProbe.timeoutSeconds`, to: '2' })] });
+  assert.equal(Buffer.byteLength(github.text('apps/podinfo/big.yaml', fix.branch)), 64 * 1024);
+});
+
+test('a folder where values are not raised offers none to raise', async () => {
+  const { fixes } = setup();
+  const { found } = await fixes.find({ folder: 'backup', kind: 'CronJob', name: 'backup' });
+  assert.equal(found.length, 1);
+  assert.equal(found[0].held, 'backup is not one of FIXES_FREE_FOLDERS, where values are raised');
+  assert.ok(found[0].knobs.length > 0);
+  assert.ok(found[0].knobs.every(knob => knob.upTo === null));
+});
+
+test('fixes_merge says it changes what is there; the tools that open pull requests only add', () => {
+  const tools = Object.fromEntries(fixTools({}).map(tool => [tool.name, tool.annotations]));
+  assert.equal(tools.fixes_merge.destructiveHint, true);
+  for (const name of ['fixes_propose', 'fixes_raise', 'fixes_revert']) assert.equal(tools[name].destructiveHint, false, name);
+  assert.equal(tools.fixes_merge.readOnlyHint, false);
+});
+
 test('a pull request pointed at another branch while it was judged is not merged', async () => {
   let looks = 0;
   const ctx = wrapped(async (github, url, init) => {

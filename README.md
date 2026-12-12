@@ -721,7 +721,7 @@ itself:
   begins with a dot, which keeps `.github` out of reach.
 - No tool adds, removes or renames a file. Only plain files count: a
   symbolic link or an executable file is not read, written or merged. A
-  manifest is 64 KB at most and has to parse as YAML.
+  manifest is 64 KB at most, also after a raise, and has to parse as YAML.
 - `fixes_raise` takes no text for a file. It names a value by its file, the
   kind and name of its document, and its place as `fixes_find` lists it,
   for example `spec.template.spec.containers[0].resources.limits.memory`,
@@ -734,10 +734,11 @@ itself:
   names. Every check on that commit is green, at least one passed, and
   every one was read. GitHub calls the pull request clean, and the branch
   has not changed a file of the fix since the fix was written. Every file
-  is a manifest in a free folder, at a path the tools would take as well,
-  and the judge below calls the whole change harmless. The pull request is
-  read once more just before the merge: GitHub holds the merge to its head,
-  but not to the branch it goes into, which can be changed.
+  is a manifest in one free folder, at a path the tools would take as well,
+  and the judge below calls the whole change harmless. The pull request and
+  the branch are read once more just before the merge: GitHub holds the
+  merge to its head, but not to the branch it goes into, to the line under
+  the fix, or to what that branch holds.
 - The words of the caller are data. `problem` and `why` stand in the pull
   request inside a fence, where GitHub shows them letter for letter, and
   `why` under a line that says it is ämtli's own reasoning and that no
@@ -753,6 +754,10 @@ cap, a request goes up only where its limit stands beside it and not above
 it, and no other byte of the file differs. A file is judged as it stands: a
 request's limit can be somewhere else, in the base a patch is laid over or
 in a LimitRange, and a request without its limit in view waits for a person.
+So a free folder holds each of its workloads whole: a patch elsewhere that
+sets the same value, such as a kustomize overlay, makes the raised value not
+the one that counts, and a request raised beside its limit can end above
+the limit the patch sets.
 
 | Value | Cap |
 | --- | --- |
@@ -785,8 +790,9 @@ merge key or a YAML directive, a value inside `{ ... }` or `[ ... ]`, a
 values for the documents of one kind and name, each with the container it
 belongs to and how far a raise would take it (`upTo`, in the value's own
 unit, `null` when not at all). A document `fixes_raise` cannot change at
-all, in a file the judge does not rule on or as one of two documents of one
-kind and name in a file, has `null` everywhere and says why in `held`.
+all, in a folder where values are not raised, in a file the judge does not
+rule on or as one of two documents of one kind and name in a file, has
+`null` everywhere and says why in `held`.
 
 Harmless means that the manifest stays valid and only grows within its
 bounds. It does not mean that the cluster takes the new pod. A larger
@@ -803,11 +809,11 @@ detail }` with the first of these that holds:
 
 | `why` | |
 | --- | --- |
-| `moved` | the head is not the commit the caller named, or the pull request changed while it was judged |
+| `moved` | the head is not the commit the caller named, or the pull request (where it goes, the line under the fix) changed while it was judged |
 | `red` | a check failed, which is told at once, or all are in and none passed |
 | `pending` | a check is still to come, none has reported yet, or not all could be read |
-| `not-clean` | GitHub does not call it clean (a draft, a conflict, behind its base), or the branch changed a file of the fix since it was written |
-| `not-free-folder` | a file lies outside `FIXES_FREE_FOLDERS`, or at a path the tools would not take: a name that begins with a dot, a file that does not end in `.yaml` or `.yml` |
+| `not-clean` | GitHub does not call it clean (a draft, a conflict, behind its base), or the branch changed a file of the fix since it was written, also while it was judged |
+| `not-free-folder` | a file lies outside `FIXES_FREE_FOLDERS`, or at a path the tools would not take (a name that begins with a dot, a file that does not end in `.yaml` or `.yml`), or the files lie in more than one folder |
 | `not-harmless` | the judge's reasons, a description without the line that names the fix's problem, or more than one commit, which is said before the folder is looked at |
 | `limit` | the day's merges are used up, or the same problem was fixed less than a day ago |
 
@@ -828,6 +834,9 @@ When GitHub's answer to a new pull request does not come (a timeout, a
 gateway in between that gave up), the server asks for the pull request by
 its branch. If that gets no answer either, the branch stays and the call
 fails: deleting the branch would close a pull request that may be there.
+A merge whose answer does not come is read back the same way. Without an
+answer to that either, it counts as done until the pull request is seen
+open again.
 
 `fixes_revert` takes a merged fix back: a pull request that puts every file
 it changed back to what it was, if the branch still holds exactly what the
@@ -848,7 +857,9 @@ anyone: a required check that is red stops the merge.
 
 The tools are made to be allowed in the gateway's policy. Three of them
 only open pull requests, and what `fixes_merge` merges is decided by the
-rules above, whoever calls it. `github_merge` of the repositories gateway
+rules above, whoever calls it. Hold none of the four that write: a call the
+owner approves runs in a process of its own, beside the session's, and the
+counts would not see each other. `github_merge` of the repositories gateway
 stays held.
 
 Settings: `FIXES_REPO` (`owner/name`), `FIXES_PATH` (the folder the
@@ -998,8 +1009,9 @@ and renew it, as
 `GATEWAY_NAME` is the name it logs under (see Logs), `STOP_GRACE_SECONDS`
 how long running tools get to finish when the pod is stopped.
 `GATEWAY_MAX_SESSIONS` (8) is how many sessions it serves at once, each
-with a server process of its own; a new session past that closes the
-oldest. The fixes server wants 1. Every other variable passes through to
+with a server process of its own. A new session past that closes the
+oldest once the calls running in it are done, and starts when that process
+has ended. The fixes server wants 1. Every other variable passes through to
 the MCP server, which is how it gets its credentials.
 
 `aemtli mcp-kanban`: `KANBAN_URL` (the byge board inside the cluster, e.g.
