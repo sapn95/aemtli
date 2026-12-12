@@ -5,6 +5,8 @@
 //   ctx.mcp('epost')         an MCP client for a gateway (approvals still apply)
 //   ctx.cards()              cards on the kanban board for what waits for the
 //                            owner, through the kanban gateway (see cards.mjs)
+//   ctx.calendar()           calendar entries made once, found again by a key
+//                            the entry carries (see calendar.mjs)
 //   ctx.ask({ prompt, ... }) one message to the model through the model proxy;
 //                            a small model by default, tokens counted
 //   ctx.notify({...})        one push, when the run is worth a look on a
@@ -39,6 +41,7 @@ import { prepareZXingModule, purgeZXingModule, readBarcodes } from 'zxing-wasm/r
 import { createRunDir, newRunId, pruneRuns, closeStaleRuns, writeJsonAtomic, RECIPE_NAME, ATTACHMENT_NAME, ATTACHMENT_TYPES } from '../store/runs.mjs';
 import { createMcpClient } from './mcp-client.mjs';
 import { jobCards } from './cards.mjs';
+import { jobCalendar } from './calendar.mjs';
 import { parseSwissQr } from './swissqr.mjs';
 import { buildPain001 } from './pain001.mjs';
 
@@ -372,6 +375,15 @@ export async function runJob({
     /** Cards on the board `board` (Ämtli unless named), one per reference. */
     cards({ board } = {}) {
       return jobCards(ctx.mcp('kanban'), { board, baseUrl: env.KANBAN_PUBLIC_URL, log });
+    },
+    /**
+     * The calendar behind the gateway `gateway` (ms365 unless named), for
+     * entries made once. `client` is a ctx.mcp() the job holds already: the
+     * gateway starts a server for each session, and a job that reads mail
+     * and enters appointments needs one, not two.
+     */
+    calendar({ gateway = 'ms365', zone, client } = {}) {
+      return jobCalendar(client ?? ctx.mcp(gateway), { zone, log });
     },
     /**
      * Asks the model once and resolves with its text. `maxTokens` is the room
