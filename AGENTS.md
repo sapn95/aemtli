@@ -86,7 +86,9 @@ base `ref=` in homelab-gitops.
   (`/api/v1`); `/search` and the board list on `/` are gone since byge 2.18.
 - A job pod's first connections can be refused while the cluster's network
   policy catches up with it; clients that run in fresh pods retry a
-  connection that was never made, and only that.
+  connection that was never made. A request that did go out is repeated
+  only where twice does no harm (`src/run/mcp-client.mjs` says which): a
+  tool that may have run is never called again.
 - `res.getHeader()` does not see what `res.writeHead(status, headers)` wrote,
   so a response cannot be asked whether it is an event stream. The request
   can (`wantsStream` in `src/shutdown.mjs`).

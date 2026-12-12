@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import Anthropic from '@anthropic-ai/sdk';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -263,17 +265,29 @@ test('a push whose connection is refused is tried again, an answer is not', asyn
     return { ok: true, status: 200, json: async () => ({ delivered: true }) };
   };
   const env = { NOTIFY_URL: 'http://aemtli-web:8082/notify', NOTIFY_TOKEN_FILE: join(dataDir, 'notify-token') };
-  const run = await runJob({ name: 'retry', recipesDir, dataDir, env, anthropic: null, fetchImpl, retryMs: 1 });
+  const said = [];
+  const run = await runJob({ name: 'retry', recipesDir, dataDir, env, anthropic: null, fetchImpl, retryMs: 5, notifyWaitMs: 60, podLog: (message, fields) => said.push([message, fields.level, fields.code]) });
   assert.equal(read(dataDir, 'retry', run.id, 'result.md'), 'true false\n');
-  assert.equal(calls, 3 + 4, 'three tries for the first, four for the second');
+  assert.ok(calls >= 3 + 3, `three tries for the first, and the second is tried for as long as it is given (${calls} tries)`);
   const log = read(dataDir, 'retry', run.id, 'run.log');
-  assert.equal(log.match(/could not reach the web pod \(ECONNREFUSED\), trying again/g).length, 2 + 3);
+  assert.equal(log.match(/could not reach the web pod \(ECONNREFUSED\), trying again/g).length, 2, 'said once for each push, not at every try');
   assert.match(log, /could not notify: fetch failed/);
+  assert.deepEqual(said.filter(([message]) => /could not reach/.test(message)), [
+    ['could not reach the web pod, trying again', 'warn', 'ECONNREFUSED'],
+    ['could not reach the web pod, trying again', 'warn', 'ECONNREFUSED'],
+  ]);
+
+  // A web pod that is away for longer than the push is given: one try, as
+  // before there was any waiting.
+  calls = 4;
+  const short = await runJob({ name: 'retry', recipesDir, dataDir, env, anthropic: null, fetchImpl, retryMs: 5, notifyWaitMs: 0 });
+  assert.equal(read(dataDir, 'retry', short.id, 'result.md'), 'false false\n');
+  assert.equal(calls, 4 + 2);
 
   // A timeout is not tried again: the push may have gone out already.
   let timedOut = 0;
   const slow = async () => { timedOut += 1; throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }); };
-  const again = await runJob({ name: 'retry', recipesDir, dataDir, env, anthropic: null, fetchImpl: slow, retryMs: 1 });
+  const again = await runJob({ name: 'retry', recipesDir, dataDir, env, anthropic: null, fetchImpl: slow, retryMs: 1, notifyWaitMs: 1000 });
   assert.equal(read(dataDir, 'retry', again.id, 'result.md'), 'false false\n');
   assert.equal(timedOut, 2, 'one try each');
 });
@@ -440,11 +454,224 @@ test('a gateway that is not up yet is waited for; one that never comes up fails 
   const never = createMcpClient('http://gw/mcp', { fetchImpl: async () => { throw refused(); }, retryMs: 5, waitMs: 30 });
   await assert.rejects(never.tools(), /was not reachable for 0 s: fetch failed \(ECONNREFUSED\)/);
 
-  // A reset may have reached the gateway: not repeated.
+  // A reset is not "not there": it is not waited for. Opening a session is
+  // safe to ask again, so it is, twice.
   let resets = 0;
-  const reset = createMcpClient('http://gw/mcp', { fetchImpl: async () => { resets++; throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }); }, retryMs: 5, waitMs: 1000 });
+  const reset = createMcpClient('http://gw/mcp', { fetchImpl: async () => { resets++; throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }); }, retryMs: 5, waitMs: 1000, repeatMs: 1 });
   await assert.rejects(reset.tools(), /fetch failed/);
-  assert.equal(resets, 1);
+  assert.equal(resets, 3);
+});
+
+const MOODY_TOOLS = [
+  { name: 'read_thing', annotations: { readOnlyHint: true } },
+  { name: 'send_thing', annotations: { readOnlyHint: false } },
+  { name: 'plain_thing' },
+];
+
+/**
+ * A gateway of few words for the client's tests. It opens a session, lists
+ * three tools, and asks `fate(n, name)` what the n-th tool call gets: 'cut'
+ * ends the connection without an answer, 'away' answers 503 the way a proxy
+ * in between would, 'broken' answers 500 as a gateway that failed itself
+ * does, 'hang' never answers, anything else is the tool's answer.
+ * `opens` and `lists` say the same for the n-th initialize and tools/list.
+ */
+async function moodyGateway(fate = () => 'ok', { opens = () => 'ok', lists = () => 'ok' } = {}) {
+  const seen = { opens: 0, lists: 0, calls: [] };
+  const server = createServer((req, res) => {
+    let text = '';
+    req.on('data', chunk => { text += chunk; });
+    req.on('end', () => {
+      if (req.method === 'DELETE') return res.writeHead(200).end('{}');
+      const msg = JSON.parse(text);
+      const answer = (result, headers = {}) => res.writeHead(200, { 'content-type': 'application/json', ...headers }).end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
+      // True when the mood took the request, so that no answer follows.
+      const moody = how => {
+        if (how === 'cut') req.socket.destroy();
+        if (how === 'away') res.writeHead(503, { 'content-type': 'text/plain' }).end('no healthy upstream');
+        if (how === 'broken') res.writeHead(500, { 'content-type': 'text/plain' }).end('internal error');
+        return how === 'cut' || how === 'away' || how === 'broken' || how === 'hang';
+      };
+      if (msg.method === 'notifications/initialized') return res.writeHead(202).end();
+      if (msg.method === 'initialize') return moody(opens(++seen.opens)) || answer({}, { 'mcp-session-id': 'one' });
+      if (msg.method === 'tools/list') return moody(lists(++seen.lists)) || answer({ tools: MOODY_TOOLS });
+      seen.calls.push(msg.params.name);
+      return moody(fate(seen.calls.length, msg.params.name)) || answer({ content: [{ type: 'text', text: JSON.stringify({ tool: msg.params.name, call: seen.calls.length }) }] });
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    url: `http://127.0.0.1:${server.address().port}/mcp`,
+    seen,
+    close() {
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+}
+
+/** Runs `body` with a moody gateway and a client for it that keeps its log lines. */
+async function withMoodyGateway(moods, options, body) {
+  const gateway = await moodyGateway(moods.fate, moods);
+  const lines = [];
+  const client = createMcpClient(gateway.url, { repeatMs: 1, waitMs: 0, log: line => lines.push(line), ...options });
+  try {
+    await body({ client, seen: gateway.seen, lines });
+  } finally {
+    gateway.close();
+  }
+}
+
+const LOST = /: the connection was lost \((ECONNRESET|UND_ERR_SOCKET)\); asking again$/;
+
+test('a tool that only reads is asked again when its gateway goes away in the middle, twice at most', async () => {
+  // A gateway that is moved while the tool reads: the third try has the answer.
+  await withMoodyGateway({ fate: n => (n <= 2 ? 'cut' : 'ok') }, {}, async ({ client, seen, lines }) => {
+    assert.deepEqual(await client.json('read_thing', { id: 1 }), { tool: 'read_thing', call: 3 });
+    assert.equal(seen.lists, 1, 'what the server lists as read-only is asked for once, at the first failure');
+    assert.equal(lines.length, 2);
+    for (const line of lines) assert.match(line, new RegExp(`^read_thing${LOST.source}`));
+    // And once it is known, not asked for again.
+    await client.call('read_thing', {});
+    assert.equal(seen.lists, 1);
+  });
+
+  await withMoodyGateway({ fate: () => 'cut' }, {}, async ({ client, seen }) => {
+    const err = await client.call('read_thing', {}).then(() => null, e => e);
+    assert.match(err.message, /fetch failed/);
+    assert.deepEqual([err.tool, err.repeated], ['read_thing', 2], 'the error says which tool, and that it was asked again');
+    assert.deepEqual(seen.calls, ['read_thing', 'read_thing', 'read_thing']);
+  });
+
+  // A 500 is the gateway failing, not a gateway that is away: asked again,
+  // it would fail the same way.
+  await withMoodyGateway({ fate: () => 'broken' }, {}, async ({ client, seen, lines }) => {
+    const err = await client.call('read_thing', {}).then(() => null, e => e);
+    assert.equal(err.status, 500);
+    assert.deepEqual([seen.calls, lines], [['read_thing'], []]);
+  });
+
+  // Something in between that answers for a gateway that is not behind it.
+  await withMoodyGateway({ fate: n => (n === 1 ? 'away' : 'ok') }, {}, async ({ client, lines }) => {
+    assert.deepEqual(await client.json('read_thing', {}), { tool: 'read_thing', call: 2 });
+    assert.deepEqual(lines, ['read_thing: the answer was 503; asking again']);
+  });
+
+  // No answer in time: each try waits the whole timeout, so one more, not two.
+  await withMoodyGateway({ fate: () => 'hang' }, { timeoutMs: 40 }, async ({ client, seen, lines }) => {
+    const err = await client.call('read_thing', {}).then(() => null, e => e);
+    assert.equal(err.name, 'TimeoutError');
+    assert.equal(seen.calls.length, 2);
+    assert.deepEqual(lines, ['read_thing: no answer in time; asking again']);
+  });
+
+  await withMoodyGateway({ fate: () => 'cut' }, { repeats: 0 }, async ({ client, seen }) => {
+    await assert.rejects(client.call('read_thing', {}), /fetch failed/);
+    assert.equal(seen.calls.length, 1, 'a client told not to repeat does not');
+  });
+});
+
+test('a tool that may have run is never asked twice, unless its caller says that twice does no harm', async () => {
+  for (const mood of ['cut', 'away', 'hang']) {
+    await withMoodyGateway({ fate: () => mood }, { timeoutMs: 40 }, async ({ client, seen, lines }) => {
+      // Listed as not read-only, and not listed either way.
+      const sent = await client.call('send_thing', { to: 'Example_Person' }).then(() => null, e => e);
+      await assert.rejects(client.call('plain_thing', {}));
+      assert.equal(sent.tool, 'send_thing');
+      assert.equal(sent.repeated, undefined);
+      assert.deepEqual(seen.calls, ['send_thing', 'plain_thing'], `${mood}: one try each`);
+      assert.deepEqual(lines, []);
+    });
+  }
+
+  await withMoodyGateway({ fate: n => (n === 1 ? 'cut' : 'ok') }, {}, async ({ client, seen, lines }) => {
+    assert.deepEqual(await client.json('send_thing', { path: 'Example_Folder/a.pdf' }, { repeat: true }), { tool: 'send_thing', call: 2 });
+    assert.equal(seen.lists, 0, 'the caller said so: the list is not needed');
+    assert.match(lines[0], new RegExp(`^send_thing${LOST.source}`));
+  });
+
+  // A list that cannot be had says nothing about the tool, and nothing is not yes.
+  await withMoodyGateway({ fate: () => 'cut', lists: () => 'cut' }, {}, async ({ client, seen }) => {
+    await assert.rejects(client.call('read_thing', {}), /fetch failed/);
+    assert.deepEqual([seen.calls.length, seen.lists], [1, 3]);
+  });
+});
+
+test('opening a session and listing the tools are asked again, whatever is called afterwards', async () => {
+  await withMoodyGateway({ opens: n => (n === 1 ? 'cut' : 'ok'), lists: n => (n === 1 ? 'away' : 'ok') }, {}, async ({ client, seen, lines }) => {
+    assert.deepEqual((await client.tools()).map(t => t.name), ['read_thing', 'send_thing', 'plain_thing']);
+    assert.deepEqual([seen.opens, seen.lists], [2, 2]);
+    assert.match(lines[0], new RegExp(`^initialize${LOST.source}`));
+    assert.equal(lines[1], 'tools/list: the answer was 503; asking again');
+  });
+
+  // The session could not be opened in three tries: a tool that sends is not
+  // tried on top of that, and one that reads is not tried three times three.
+  await withMoodyGateway({ opens: () => 'cut' }, {}, async ({ client, seen }) => {
+    await assert.rejects(client.call('send_thing', {}), /fetch failed/);
+    assert.equal(seen.opens, 3);
+    await assert.rejects(client.call('read_thing', {}, { repeat: true }), /fetch failed/);
+    assert.equal(seen.opens, 6);
+    assert.deepEqual(seen.calls, []);
+  });
+});
+
+test('a job whose gateway goes away while it reads still gets its answer, and both logs say what happened', async () => {
+  const gateway = await moodyGateway(n => (n === 1 ? 'cut' : 'ok'));
+  const { recipesDir, dataDir } = dirs({ reads: 'export default async ctx => (await ctx.mcp("moody").call("read_thing", {})).text;\n' });
+  const said = [];
+  try {
+    const run = await runJob({ name: 'reads', recipesDir, dataDir, env: {}, anthropic: null, gateways: { moody: gateway.url }, repeatMs: 1, podLog: (message, fields) => said.push([message, fields.level, fields.gateway, fields.recipe]) });
+    assert.equal(run.status, 'succeeded');
+    assert.equal(read(dataDir, 'reads', run.id, 'result.md'), '{"tool":"read_thing","call":2}\n');
+    assert.match(read(dataDir, 'reads', run.id, 'run.log'), /Z read_thing: the connection was lost \((ECONNRESET|UND_ERR_SOCKET)\); asking again\n/);
+    const line = said.find(([message]) => /asking again/.test(message));
+    assert.deepEqual(line.slice(1), ['warn', 'moody', 'reads']);
+  } finally {
+    gateway.close();
+  }
+});
+
+test('a question waits for a model proxy that is not there yet, and for no other failure', async () => {
+  // A port nothing listens on: the proxy's pod is starting again.
+  const placeholder = createServer();
+  placeholder.listen(0, '127.0.0.1');
+  await once(placeholder, 'listening');
+  const { port } = placeholder.address();
+  placeholder.close();
+  await once(placeholder, 'close');
+
+  const { recipesDir, dataDir } = dirs({ asks: 'export default async ctx => ctx.ask({ prompt: "Sag etwas." });\n' });
+  // The SDK as a job has it, without its own tries, which only take time here.
+  const anthropic = new Anthropic({ apiKey: 'placeholder', baseURL: `http://127.0.0.1:${port}`, maxRetries: 0, timeout: 10_000 });
+  let model = null;
+  const up = Promise.withResolvers();
+  const podLog = message => {
+    if (!/^could not reach the model proxy/.test(message) || model) return;
+    model = spawn(process.execPath, [fixture('fake-llm.mjs')], { env: { ...process.env, FAKE_LLM_PORT: String(port), FAKE_LLM_REPLY: 'Da bin ich.', FAKE_LLM_REQUIRE_KEY: '' } });
+    model.stdout.once('data', () => up.resolve());
+  };
+  try {
+    const run = await runJob({ name: 'asks', recipesDir, dataDir, env: {}, anthropic, retryMs: 20, askWaitMs: 30_000, podLog });
+    await up.promise;
+    assert.deepEqual([run.status, run.error], ['succeeded', null]);
+    assert.equal(read(dataDir, 'asks', run.id, 'result.md'), 'Da bin ich.\n');
+    assert.equal(read(dataDir, 'asks', run.id, 'run.log').match(/could not reach the model proxy \(ECONNREFUSED\), trying again/g).length, 1);
+  } finally {
+    model?.kill();
+  }
+
+  // The same shape as the SDK's error, for the two ways the waiting ends.
+  const refused = () => Object.assign(new Error('Connection error.'), { cause: Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }) });
+  let tries = 0;
+  const never = await runJob({ name: 'asks', recipesDir, dataDir, env: {}, anthropic: { messages: { create: async () => { tries += 1; throw refused(); } } }, retryMs: 5, askWaitMs: 40 });
+  assert.deepEqual([never.status, never.error], ['failed', 'Connection error.']);
+  assert.ok(tries >= 2, 'it kept asking for as long as it was given');
+
+  let answered = 0;
+  const overloaded = await runJob({ name: 'asks', recipesDir, dataDir, env: {}, anthropic: { messages: { create: async () => { answered += 1; throw Object.assign(new Error('529 overloaded'), { status: 529 }); } } }, retryMs: 5, askWaitMs: 1000 });
+  assert.deepEqual([overloaded.status, overloaded.error, answered], ['failed', '529 overloaded', 1], 'what reached the proxy is the SDK\'s to repeat, not the job\'s');
 });
 
 test('a job reads the QR code on a PDF and keeps a file with its run', async () => {

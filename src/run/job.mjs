@@ -39,7 +39,7 @@ import { pathToFileURL } from 'node:url';
 import Anthropic from '@anthropic-ai/sdk';
 import { prepareZXingModule, purgeZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { createRunDir, newRunId, pruneRuns, closeStaleRuns, writeJsonAtomic, RECIPE_NAME, ATTACHMENT_NAME, ATTACHMENT_TYPES } from '../store/runs.mjs';
-import { createMcpClient } from './mcp-client.mjs';
+import { createMcpClient, notThere, codeOf } from './mcp-client.mjs';
 import { jobCards } from './cards.mjs';
 import { jobCalendar } from './calendar.mjs';
 import { parseSwissQr } from './swissqr.mjs';
@@ -122,9 +122,6 @@ const LOG_ROOM = 64 * 1024;
 // What a run that was told to stop resolves with, in place of the job's result.
 const STOPPED = Symbol('stopped');
 
-// Errors that mean the connection was never made, so a push is safe to try again.
-const CONNECT = new Set(['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
-
 /**
  * Runs job `name`, writing run.json, result.md and run.log under `dataDir`.
  * Resolves with the run record.
@@ -140,8 +137,15 @@ export async function runJob({
   gateways = {},
   anthropic = anthropicFrom(env),
   fetchImpl = fetch,
-  // The first wait before a push is tried again; it doubles each time.
-  retryMs = 2000,
+  // A push or a question whose connection could not be made is tried again
+  // every retryMs, for as long as these say: the web pod and the model proxy
+  // restart with every image, and either may be on its way to another node.
+  retryMs = 5000,
+  notifyWaitMs = 90_000,
+  askWaitMs = 180_000,
+  // The pause before a tool call that is safe to repeat is made again
+  // (mcp-client.mjs); it doubles.
+  repeatMs = 2000,
   now = () => new Date(),
   // The pod's own log (log.mjs): what the runner did, in names and numbers.
   // What a job writes with ctx.log stays in run.log, with the run.
@@ -202,6 +206,28 @@ export async function runJob({
   const ntfy = !relay && env.NTFY_URL && env.NTFY_TOPIC && env.NTFY_TOKEN_FILE
     ? { url: new URL(env.NTFY_URL).origin + new URL(env.NTFY_URL).pathname.replace(/\/$/, ''), topic: env.NTFY_TOPIC, tokenFile: env.NTFY_TOKEN_FILE }
     : null;
+
+  /**
+   * Runs `send` until its connection is made, for up to `waitMs`. Only a
+   * request that reached nothing is made again: an answer, a refusal by the
+   * other side and a timeout are thrown as they are, because what was sent
+   * may have arrived.
+   */
+  async function whenReachable(what, send, waitMs) {
+    const until = Date.now() + waitMs;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await send();
+      } catch (err) {
+        if (!notThere(err) || Date.now() + retryMs > until) throw err;
+        if (attempt === 1) {
+          log(`could not reach ${what} (${codeOf(err)}), trying again`);
+          say(`could not reach ${what}, trying again`, { level: 'warn', code: codeOf(err) });
+        }
+        await new Promise(resolve => setTimeout(resolve, retryMs));
+      }
+    }
+  }
 
   const files = [];
   const problems = [];
@@ -330,10 +356,10 @@ export async function runJob({
         ...(click ? { click } : {}),
       };
       // A new pod may not reach anything for its first seconds, until the
-      // network policy knows it: a connection that could not be made is
-      // tried again, three more times, 2, 4 and 8 seconds apart. Nothing
-      // else is: an answer, even a refusal by the server, or a timeout,
-      // after which the push may have gone out already.
+      // network policy knows it, and the web pod may be starting again: a
+      // connection that could not be made is tried again for a minute and a
+      // half. Nothing else is: an answer, even a refusal by the server, or
+      // a timeout, after which the push may have gone out already.
       const post = () => fetchImpl(target.url, {
         method: 'POST',
         headers: {
@@ -348,18 +374,7 @@ export async function runJob({
         signal: AbortSignal.timeout(10_000),
       });
       try {
-        let res;
-        for (let attempt = 0; ; attempt += 1) {
-          try {
-            res = await post();
-            break;
-          } catch (err) {
-            if (attempt === 3 || !CONNECT.has(err.cause?.code)) throw err;
-            log(`could not reach ${relay ? 'the web pod' : 'ntfy'} (${err.cause?.code ?? err.message}), trying again`);
-            say(`could not reach ${relay ? 'the web pod' : 'ntfy'}, trying again`, { level: 'warn', code: err.cause?.code });
-            await new Promise(resolve => setTimeout(resolve, retryMs * 2 ** attempt));
-          }
-        }
+        const res = await whenReachable(relay ? 'the web pod' : 'ntfy', post, notifyWaitMs);
         if (!res.ok) throw new Error(`${relay ? 'the web pod' : 'ntfy'} answered ${res.status}`);
         // The web pod answers 200 with whether any channel took it.
         if (relay && !(await res.json().catch(() => ({}))).delivered) throw new Error('the web pod had no channel that took it');
@@ -385,7 +400,7 @@ export async function runJob({
     mcp(gateway) {
       const url = gateways[gateway];
       if (!url) throw new Error(`no gateway "${gateway}" in MCP_GATEWAYS`);
-      const client = createMcpClient(url, { fetchImpl, log: line => { log(line); say(line, { level: 'warn', gateway }); } });
+      const client = createMcpClient(url, { fetchImpl, repeatMs, log: line => { log(line); say(line, { level: 'warn', gateway }); } });
       clients.push(client);
       return client;
     },
@@ -409,13 +424,15 @@ export async function runJob({
      * default) keeps the thinking short.
      */
     async ask({ prompt, system, model = DEFAULT_MODEL, maxTokens = 1024, effort = 'low' }) {
-      const response = await anthropic.messages.create({
+      // A proxy that is not there yet is waited for, as a gateway is. What
+      // did reach it (an overloaded model, a 5xx) is the SDK's to try again.
+      const response = await whenReachable('the model proxy', () => anthropic.messages.create({
         model,
         max_tokens: maxTokens + THINKING_ROOM,
         output_config: { effort },
         ...(system ? { system } : {}),
         messages: [{ role: 'user', content: prompt }],
-      });
+      }), askWaitMs);
       models.add(model);
       tokens.input += response.usage?.input_tokens ?? 0;
       tokens.output += response.usage?.output_tokens ?? 0;
