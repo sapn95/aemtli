@@ -284,11 +284,13 @@ most. The entry is created with a `transactionId` made from the key, so Graph
 gives the same entry back when a second create for the key arrives while the
 first is under way.
 
-A key stands for one entry for good. An entry the owner deleted is not made
-again under its key by anything this helper promises: what Graph does with a
-`transactionId` whose entry is gone is not documented. A job that wants a new
-entry for the same thing gives it a new key, and a job that must not bring
-back what the owner removed keeps that in `ctx.state`.
+`ensure` does not remember what the owner deleted. The `transactionId` stops a
+second create only while the first entry stands: once that entry is deleted,
+Graph makes a new one for the same `transactionId` (measured in December 2026;
+its documentation does not say). So a job that must not bring back what the
+owner removed keeps the key in `ctx.state`. Keys are told apart to the letter.
+Graph's filter on the property ignores case, and the helper checks its answer
+again.
 
 Every list and every view is read to its last page. Graph hands out ten
 events unless asked for more and names the next page in `@odata.nextLink`;
