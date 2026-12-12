@@ -585,15 +585,25 @@ lasts:
 - an Argo CD application that is out of sync, that has been degraded,
   missing or of unknown health for more than ten minutes, or that has been
   progressing for more than half an hour (an app is degraded for a moment
-  whenever one of its pods is replaced);
+  whenever one of its pods is replaced). Since when comes from the
+  application's `status.health.lastTransitionTime`. An Argo CD that does not
+  write it gets no such patience: degraded counts at once there, and
+  progressing is not reported;
 - pods that crash, cannot pull their image, or wait to start for more than
   ten minutes, one problem per Deployment, StatefulSet or DaemonSet;
-- a Deployment that has had no available pod for more than five minutes;
+- a Deployment that Kubernetes has called unavailable for more than five
+  minutes (`Available=False`: fewer pods available than its rollout strategy
+  may leave it with, which is no pod at all for a single pod with the default
+  strategy). The problem says since when (`since`). A Deployment that may
+  lose every pod in a rollout, with `maxUnavailable` as large as its
+  replicas, is never called so and is not reported here;
 - a workload whose pods keep being replaced (see below);
 - a CronJob whose last run failed, or that missed two runs in a row. The
   problem says why Kubernetes gave up on the Job (`reason`), when the last
   good run was (`lastSuccess`) and how many runs are missing since
-  (`missedRuns`, counted up to 100);
+  (`missedRuns`, counted up to 100). A run counts as missing once it is an
+  hour late, or as soon as its Job has failed. The count is left out for a
+  schedule it cannot be made from, such as one that names a day or a month;
 - a node that is not ready or under disk, memory or PID pressure;
 - fewer than three ready nodes with the role `node-role.kubernetes.io/etcd`,
   if any node has it (a cluster on SQLite has none and is not judged);
@@ -610,15 +620,19 @@ lasts:
 Pods that are replaced again and again show in no single look: at any one
 moment the workload has its pod, or is without one for a minute. So
 `cluster_health` counts the pods of each Deployment, StatefulSet and
-DaemonSet that were made in the last hour from a pod template older than
-that, and remembers them from one call to the next: its answer carries
-`seen`, and the caller hands that back with the next call. A workload churns
+DaemonSet that were made in the last hour, and remembers them from one call
+to the next: its answer carries `seen`, and the caller hands that back with
+the next call. The pods a new pod template brought are its rollout and are
+not counted, as many of them as the workload has pods. A workload churns
 when more than twice its pods were replaced in an hour, which is three for a
-workload of one pod. A night of node reboots stays below that. Three
-workloads churning at once
-are one problem of the cluster (`churn/cluster`), and each of them carries
-`under: churn/cluster`. A Deployment that is without a pod because of it
-carries `under` too, so a watch can say one thing once.
+workload of one pod. Its size is the largest it had in that hour, so the
+pods a scale-up added are no churn once it is scaled down again. A night of
+node reboots stays below that. Three workloads churning at once are one
+problem of the cluster (`churn/cluster`), and each of them carries
+`under: churn/cluster`. A Deployment that became unavailable when one of its
+pods was replaced, or had one replaced since, carries `under` too, so a
+watch can say one thing once. One whose last replacement was earlier is down
+for a reason of its own and carries none.
 
 Where a handgrip may help, the problem names it, and a tool does it:
 `cluster_restart` restarts a Deployment whose pods crash, `cluster_rerun`
@@ -642,16 +656,20 @@ With `CLUSTER_LOGS_URL` set to a log store that speaks VictoriaLogs' query
 API, `cluster_logs_search` finds lines a pod's own log no longer has, such
 as those of a pod that is gone. The query is LogsQL. The time range is the
 last hour unless the call names one, and 24 hours at most. The answer is
-the newest 200 lines and 64 KB at most, blanked like a log. The namespace
-is not part of the query: it goes to the store as `extra_filters`, which
-the store applies to the query and to every query inside it, and it has to
-be on `CLUSTER_LOG_NAMESPACES`. Without the setting the tool is not listed.
+the newest 200 lines and 64 KB at most, blanked like a log, the pod and the
+container of a line included. Rows of a query that counts or groups come in
+the order the query gave them, and the first of them when there are too
+many. The namespace is not part of the query: it goes to the store as
+`extra_filters`, which the store applies to the query and to every query
+inside it, and it has to be on `CLUSTER_LOG_NAMESPACES`. Without the setting
+the tool is not listed.
 
 A list the API server refuses with 429 while its cache warms up after a
 restart is asked for again after its Retry-After, up to three times and for
 at most ten seconds, so one server restarting does not fail a run.
 
-A job, `cluster-watch`, calls it every ten minutes. It pushes only when a
+A job, `cluster-watch`, calls it every ten minutes and hands back the
+`seen` of its last call, which it keeps in its state. It pushes only when a
 problem is new or gone, uses each handgrip at most once in six hours per
 problem, and asks the model for a two-line diagnosis from the log and the
 events only for a new problem. A run that finds nothing new uses no tokens.
