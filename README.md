@@ -213,6 +213,14 @@ export default async function (ctx) {
   unless named) is made on first use. `ensure` hands back the card's `url`
   and `url(id)` builds one, so a report can link the card; both are null
   without `KANBAN_PUBLIC_URL`, never a guessed address.
+- `ctx.calendar({ gateway, client })` makes calendar entries once, through
+  the gateway named `ms365` unless another is named. `ensure(key, event)`
+  makes the entry only when none carries `key`, `cancel(key)` cancels it,
+  `find(key)` and `list(prefix)` read what a job made, and
+  `view({ start, end })` reads a window to its last page. A job that holds
+  `ctx.mcp('ms365')` already, for the mail, passes it as `client`: the
+  gateway starts a server for each session, and one is enough. See "Calendar
+  entries, made once" below.
 - `ctx.state` is kept between runs (`ctx.saveState()`), for "only what is
   new". A save stands even if the run fails after it, so save right after
   each outward step and never before what still has to be reported. `ctx.params`, `ctx.fetch`, `ctx.log` and `ctx.now` do what they say.
@@ -225,6 +233,83 @@ The example's `release-watch` is a job: the feeds are read and filtered in
 code, and the model is asked only to sum up releases it has not seen. A week
 with nothing new costs nothing; the goose recipe it replaced spent about
 30,000 tokens on the same answer.
+
+## Calendar entries, made once
+
+A job that reads the same mail, list or letter again must not enter its
+appointment again. Comparing subjects does not hold: a model words the same
+dinner differently for every mail of a thread, and the owner renames entries.
+So an entry carries a key that the job chooses, and the job finds the entry by
+that key alone:
+
+```js
+const zone = 'W. Europe Standard Time';
+const made = await ctx.calendar().ensure(`dentist/${day}T${time}`, {
+  subject: 'Dentist',
+  start: { dateTime: `${day}T${time}:00`, timeZone: zone },
+  end: { dateTime: `${day}T${until}:00`, timeZone: zone },
+}, {
+  // His own entry for it, made by hand, has no key: the same start will do.
+  same: e => !e.isAllDay && e.start.dateTime.startsWith(`${day}T${time}`),
+});
+if (made.status === 'created') ctx.log(`entered: ${made.link}`);
+```
+
+`ensure(key, event, { same, window, update, apply })` works in this order:
+
+1. An entry with the key is there. It stays, whatever its subject and its day
+   are by now. With `update` (a list out of `start`, `end`, `subject`,
+   `showAs` and `sensitivity`) those fields follow `event` when they differ,
+   which is how an entry follows the thing it was made for.
+2. `same(existing)` says that an entry without the key is this one: the
+   owner's own, an invitation, or one from before the key. It is asked about
+   every event in `window` (`{ start, end }`, the days of `event` unless
+   given). Such an entry is never changed.
+3. Otherwise the entry is made.
+
+It resolves with `{ status, by, key, id, link, subject, start, end }`.
+`status` is `created`, `exists`, `updated` or `held`; with `apply: false`
+nothing is written and it is `would create` or `would update`. `by` is `key`
+or `same` for an entry that was there. Times are wall time in the calendar's
+zone (`Europe/Zurich` unless `ctx.calendar({ zone })` names another) and are
+compared as text, so a job writes start and end in that zone.
+
+The key is kept in the entry, in a named property of aemtli's own
+(`singleValueExtendedProperties`, `KEY_PROPERTY` in `src/run/calendar.mjs`).
+No Outlook client shows it, and renaming or moving the entry leaves it alone.
+Whether such a property travels with an invitation depends on how the mail
+leaves Exchange, so a key says nothing the invitation does not say: hash what
+is private. A key is letters, digits and `. _ : / @ -`, 200 characters at
+most. The entry is created with a `transactionId` made from the key, so Graph
+gives the same entry back when a second create for the key arrives while the
+first is under way.
+
+A key stands for one entry for good. An entry the owner deleted is not made
+again under its key by anything this helper promises: what Graph does with a
+`transactionId` whose entry is gone is not documented. A job that wants a new
+entry for the same thing gives it a new key, and a job that must not bring
+back what the owner removed keeps that in `ctx.state`.
+
+Every list and every view is read to its last page. Graph hands out ten
+events unless asked for more and names the next page in `@odata.nextLink`;
+past fifty pages the helper fails rather than work with part of a calendar.
+
+The calls go through the gateway like any other, so the policy decides what
+waits. With `hold_if` on `body.attendees`, an entry that invites somebody
+comes back as `held` with the `request` it waits as, and so does
+`cancel(key)` where cancellations need a yes. The gateway hands the same
+pending request back for the same call, but a job should still keep in
+`ctx.state` that it asked: a call the owner turned down would be asked again.
+`cancel` is for an entry with attendees, who are told; Graph refuses it for
+one without.
+
+The tool names and arguments are those of
+[ms-365-mcp-server](https://github.com/softeria/ms-365-mcp-server):
+`list-calendar-events`, `get-calendar-view`, `create-calendar-event`,
+`update-calendar-event` and `cancel-calendar-event`. The tests run against a
+calendar kept in memory (`test/fixtures/fake-calendar.mjs`) that pages,
+answers in UTC unless asked for a zone, shows a named property only when it
+is expanded and gives one entry back for one `transactionId`, as Graph does.
 
 ## Tools that need a yes
 
