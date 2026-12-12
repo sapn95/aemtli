@@ -87,3 +87,6 @@ base `ref=` in homelab-gitops.
 - A job pod's first connections can be refused while the cluster's network
   policy catches up with it; clients that run in fresh pods retry a
   connection that was never made, and only that.
+- `res.getHeader()` does not see what `res.writeHead(status, headers)` wrote,
+  so a response cannot be asked whether it is an event stream. The request
+  can (`wantsStream` in `src/shutdown.mjs`).

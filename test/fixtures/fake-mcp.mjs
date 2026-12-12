@@ -42,6 +42,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (args.crash) process.exit(3);
       // What a server writes to stderr is its log, which the gateway passes on.
       if (args.stderr) process.stderr.write(`${args.stderr}\n`);
+      // A tool that takes its time, for a gateway that is told to stop meanwhile.
+      if (args.slowMs) return void setTimeout(() => ok({ content: [{ type: 'text', text: `${name} took its time` }] }), Number(args.slowMs));
       // A letter's PDF, as base64: megabytes on one line.
       if (args.bytes) return ok({ content: [{ type: 'text', text: 'x'.repeat(Number(args.bytes)) }] });
       if (args.fail) return ok({ content: [{ type: 'text', text: `could not ${name}` }], isError: true });

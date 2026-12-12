@@ -668,6 +668,22 @@ of the chore starts, so the dashboard shows the run that was cut and the one
 that did the work. The second pod starts from what the first one saved: a
 job that acts outward calls `ctx.saveState()` after each step.
 
+## A server that is told to stop
+
+`aemtli web`, `aemtli mcp-gateway` and `aemtli model-proxy` end in order when
+their pod is moved. On SIGTERM they stop listening, finish the calls they are
+answering, and exit. A call that arrives after that is refused, and a
+refused connection is the one failure every client here tries again, so it
+reaches the next pod. A gateway closes its MCP servers after the tools that
+are running, not before: a tool that was cut may have run or not, and nobody
+can tell which.
+
+They take `STOP_GRACE_SECONDS` for this (25, under the 30 seconds Kubernetes
+gives a pod unless told otherwise). What is not done by then is cut, and the
+last log line says how many calls that were. A gateway whose tools run for
+longer needs a longer `terminationGracePeriodSeconds` on its pod, and the same
+number less a few seconds here.
+
 ## Logs
 
 Every pod writes one line per event to stdout, as JSON with the same fields
@@ -725,6 +741,7 @@ suffixes Kubernetes adds: `aemtli-mcp-epost-7c9f8d6b5-x2x4q` is `epost`.
 | `NOTIFY_PORT`, `NOTIFY_TOKEN_FILE` | | the port where jobs hand in a push, and its token; without the file the port stays closed |
 | `NOTIFY_STATE_FILE` | `$DATA_DIR/notified.json` | which held calls were pushed already |
 | `STATE_DIR` | | where the UI keeps the favourite chores and which conversations are archived; without it there are neither |
+| `STOP_GRACE_SECONDS` | `25` | how long the calls in flight get to finish on SIGTERM; also for `aemtli mcp-gateway` and `aemtli model-proxy` |
 
 `aemtli mcp-gateway`: `MCP_COMMAND` (the server's argv as JSON),
 `POLICY_FILE`, `ADMIN_TOKEN_FILE` (at least 16 characters), `STATE_DIR`
@@ -732,8 +749,10 @@ suffixes Kubernetes adds: `aemtli-mcp-epost-7c9f8d6b5-x2x4q` is `epost`.
 `GATEWAY_ACCOUNT` for a server with a login of its own: the tools that tell
 and renew it, as
 `{"status":{"tool":"verify-login"},"login":{"tool":"login","arguments":{"force":true}}}`.
-`GATEWAY_NAME` is the name it logs under (see Logs). Every other variable
-passes through to the MCP server, which is how it gets its credentials.
+`GATEWAY_NAME` is the name it logs under (see Logs), `STOP_GRACE_SECONDS`
+how long running tools get to finish when the pod is stopped. Every other
+variable passes through to the MCP server, which is how it gets its
+credentials.
 
 `aemtli mcp-kanban`: `KANBAN_URL` (the byge board inside the cluster, e.g.
 `http://kanban.kanban.svc.cluster.local:17808`), and for byge's service
