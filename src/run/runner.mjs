@@ -48,7 +48,10 @@ function runGoose({ goose, args, env, logPath, signal }) {
     // A full disk must not take the runner down before it records the run.
     log.on('error', () => {});
     const stop = () => child.kill('SIGTERM');
-    signal?.addEventListener('abort', stop, { once: true });
+    // Told to stop before goose was started: an abort that is past calls no
+    // listener, and goose would do all of its work.
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
     let done = false;
     /** Settles once: the log is flushed to disk before anyone reads it. */
     const finish = (code, note) => {
@@ -143,6 +146,12 @@ export async function runRecipe({
     error: status === 'succeeded' ? null : error,
   });
   writeJsonAtomic(join(dir, 'run.json'), record);
-  pruneRuns(dataDir, recipe, keep);
+  // The run is written down, and nothing after that may fail it: a pod that
+  // ended in an error here would have its work done a second time.
+  try {
+    pruneRuns(dataDir, recipe, keep);
+  } catch (err) {
+    podLog('old runs were not put away', { level: 'warn', error: err });
+  }
   return record;
 }

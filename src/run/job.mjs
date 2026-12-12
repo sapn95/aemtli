@@ -456,12 +456,10 @@ export async function runJob({
     const job = await import(pathToFileURL(file).href);
     if (typeof job.default !== 'function') throw new Error(`${name}.mjs has no default export to run`);
     // A job cannot be interrupted, only left: whatever it still awaits ends
-    // with the process, and what it saved with ctx.saveState() stands.
-    const stopped = new Promise(resolve => {
-      if (signal?.aborted) resolve(STOPPED);
-      else signal?.addEventListener('abort', () => resolve(STOPPED), { once: true });
-    });
-    const out = await Promise.race([job.default(ctx), stopped]);
+    // with the process, and what it saved with ctx.saveState() stands. One
+    // that was told to stop before it began is not begun.
+    const stopped = new Promise(resolve => signal?.addEventListener('abort', () => resolve(STOPPED), { once: true }));
+    const out = signal?.aborted ? STOPPED : await Promise.race([job.default(ctx), stopped]);
     if (out === STOPPED) {
       status = 'cancelled';
       error = 'stopped before it finished';
@@ -496,6 +494,12 @@ export async function runJob({
     ...(problems.length ? { problems } : {}),
   });
   writeJsonAtomic(join(dir, 'run.json'), record);
-  pruneRuns(dataDir, name, keep);
+  // The run is written down, and nothing after that may fail it: a pod that
+  // ended in an error here would have its work done a second time.
+  try {
+    pruneRuns(dataDir, name, keep);
+  } catch (err) {
+    say('old runs were not put away', { level: 'warn', error: err });
+  }
   return record;
 }
