@@ -29,7 +29,8 @@
 
 /** A release tag, as the release workflows match it (`v*`), in SemVer. */
 export const TAG = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const SHA = /^[0-9a-f]{40}$/;
+/** A commit as git names it in full. */
+export const SHA = /^[0-9a-f]{40}$/;
 const NAME = /^[\w.-]{1,100}$/;
 const PER_PAGE = 100;
 const MAX_PAGES = 5;
@@ -38,7 +39,7 @@ const GREEN = new Set(['success', 'skipped', 'neutral']);
 const CI_DIR = '.github/';
 // What GitHub calls a pull request that can be merged as it stands; it
 // answers "unknown" (and mergeable null) while it is still working it out.
-const CLEAN = new Set(['clean', 'has_hooks']);
+export const CLEAN = new Set(['clean', 'has_hooks']);
 const METHODS = new Set(['rebase', 'squash']);
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -76,7 +77,7 @@ export function judgeChecks(runs, statuses) {
 }
 
 /** Why `checks` stops a merge or a release, or null if it does not. */
-function notGreen(checks, sha) {
+export function notGreen(checks, sha) {
   if (!checks.complete) return `more checks reported on ${sha} than can be read here`;
   if (checks.state === 'green') return null;
   if (checks.state === 'none') return checks.ran ? `no check on ${sha} passed: every one was skipped` : `no check has reported on ${sha} yet`;
@@ -85,14 +86,12 @@ function notGreen(checks, sha) {
 }
 
 /**
- * `owner` the account, `token` a function that resolves to a token for it
- * (the App's installation token).
+ * One call to the GitHub REST API: `token` is a function that resolves to a
+ * token, asked on every call because the App's runs out after an hour. What
+ * GitHub refuses is thrown in its own words, with its `status`.
  */
-export function createGitHub({ owner, token, api = 'https://api.github.com', fetchImpl = fetch, timeoutMs = 20_000 }) {
-  if (!NAME.test(String(owner ?? ''))) throw new Error('GITHUB_OWNER must name the account');
-  if (typeof token !== 'function') throw new Error('a token source is needed');
-
-  async function call(method, where, body) {
+export function githubCall({ token, api = 'https://api.github.com', fetchImpl = fetch, timeoutMs = 20_000 }) {
+  return async function call(method, where, body) {
     const res = await fetchImpl(`${api}${where}`, {
       method,
       headers: {
@@ -114,7 +113,46 @@ export function createGitHub({ owner, token, api = 'https://api.github.com', fet
     }
     if (!res.ok) throw fail(res.status, `GitHub answered ${res.status}: ${json?.message ?? (text.slice(0, 200) || res.statusText)}`);
     return json;
+  };
+}
+
+/**
+ * Every page of a list, up to MAX_PAGES. `pick` takes the items out of a
+ * page for the APIs that wrap them in an object.
+ */
+export async function readPages(call, where, pick = page => page) {
+  const all = [];
+  const join = where.includes('?') ? '&' : '?';
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const got = pick(await call('GET', `${where}${join}per_page=${PER_PAGE}&page=${page}`)) ?? [];
+    all.push(...got);
+    if (got.length < PER_PAGE) return { items: all, complete: true };
   }
+  return { items: all, complete: false };
+}
+
+/**
+ * What the checks on one commit of the repository at `base`
+ * ("/repos/owner/name") say, and whether every one of them was read.
+ */
+export async function readChecks(call, base, sha) {
+  const runs = await readPages(call, `${base}/commits/${sha}/check-runs`, p => p?.check_runs);
+  const combined = await call('GET', `${base}/commits/${sha}/status?per_page=${PER_PAGE}`);
+  const statuses = combined?.statuses ?? [];
+  // A check that was not read cannot be called green.
+  const complete = runs.complete && (combined?.total_count ?? statuses.length) <= statuses.length;
+  return { ...judgeChecks(runs.items, statuses), complete };
+}
+
+/**
+ * `owner` the account, `token` a function that resolves to a token for it
+ * (the App's installation token).
+ */
+export function createGitHub({ owner, token, api = 'https://api.github.com', fetchImpl = fetch, timeoutMs = 20_000 }) {
+  if (!NAME.test(String(owner ?? ''))) throw new Error('GITHUB_OWNER must name the account');
+  if (typeof token !== 'function') throw new Error('a token source is needed');
+
+  const call = githubCall({ token, api, fetchImpl, timeoutMs });
 
   /** A GET that answers null for 404, for things that may not exist. */
   const maybe = where => call('GET', where).catch(err => {
@@ -122,20 +160,7 @@ export function createGitHub({ owner, token, api = 'https://api.github.com', fet
     throw err;
   });
 
-  /**
-   * Every page of a list, up to MAX_PAGES. `pick` takes the items out of a
-   * page for the APIs that wrap them in an object.
-   */
-  async function pages(where, pick = page => page) {
-    const all = [];
-    const join = where.includes('?') ? '&' : '?';
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const got = pick(await call('GET', `${where}${join}per_page=${PER_PAGE}&page=${page}`)) ?? [];
-      all.push(...got);
-      if (got.length < PER_PAGE) return { items: all, complete: true };
-    }
-    return { items: all, complete: false };
-  }
+  const pages = (where, pick) => readPages(call, where, pick);
 
   const base = repo => `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(checkRepo(repo))}`;
   const pullNumber = n => {
@@ -147,14 +172,7 @@ export function createGitHub({ owner, token, api = 'https://api.github.com', fet
     return sha;
   };
 
-  async function checks(repo, sha) {
-    const runs = await pages(`${base(repo)}/commits/${sha}/check-runs`, p => p?.check_runs);
-    const combined = await call('GET', `${base(repo)}/commits/${sha}/status?per_page=${PER_PAGE}`);
-    const statuses = combined?.statuses ?? [];
-    // A check that was not read cannot be called green.
-    const complete = runs.complete && (combined?.total_count ?? statuses.length) <= statuses.length;
-    return { ...judgeChecks(runs.items, statuses), complete };
-  }
+  const checks = (repo, sha) => readChecks(call, base(repo), sha);
 
   async function pull(repo, number) {
     const pr = await call('GET', `${base(repo)}/pulls/${pullNumber(number)}`);
