@@ -183,6 +183,15 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
   // The merges this process made in the last day, so that a list GitHub has
   // not brought up to date yet still counts them.
   const mergedHere = [];
+  const remember = (number, key, at) => {
+    const since = now().getTime() - DAY;
+    const kept = mergedHere.filter(fix => fix.at > since && fix.number !== number);
+    mergedHere.splice(0, mergedHere.length, ...kept, ...(at > since ? [{ number, key, at }] : []));
+  };
+  const forget = number => {
+    const kept = mergedHere.filter(fix => fix.number !== number);
+    mergedHere.splice(0, mergedHere.length, ...kept);
+  };
   const full = rel => `${root}/${rel}`;
   const short = whole => whole.slice(root.length + 1);
   const stamp = () => now().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
@@ -558,8 +567,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
           }
           const docs = read.documents.filter(doc => doc.kind === kind && doc.name === name);
           // A raise names its document by kind and name, in a file the judge
-          // rules on. What fixes_raise would refuse is not offered.
-          const held = whyNotAManifest(file.path)
+          // rules on, in a free folder. What fixes_raise would refuse is not
+          // offered.
+          const held = (freeIn.includes(where) ? null : `${where} is not one of FIXES_FREE_FOLDERS, where values are raised`)
+            ?? whyNotAManifest(file.path)
             ?? (docs.length > 1 ? `the file holds ${docs.length} documents that are ${brief(kind)} ${brief(name)}, and a raise tells them apart by kind and name alone` : null);
           found.push(...docs.map(doc => (held ? { path: file.path, ...doc, knobs: doc.knobs.map(knob => ({ ...knob, upTo: null })), held } : { path: file.path, ...doc })));
         }));
@@ -639,6 +650,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
             throw err.status === 400 ? fail(400, `${rel}: ${err.message}`) : err;
           }
         }
+        // A longer number makes a longer file, and fixes_merge reads none
+        // past the size a manifest may have here.
+        const bytes = Buffer.byteLength(after);
+        if (bytes > MAX_BYTES) throw fail(400, `${rel} would be ${bytes} bytes after the raise, and a manifest here is at most ${MAX_BYTES}`);
         pairs.push({ path: rel, before, after });
       }
       // The values were checked one by one. The judge sees the whole, and a
@@ -660,10 +675,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
      * why, detail }`. The first of these that holds is the one told: moved,
      * red (a check failed, which is said at once, or all are in and none
      * passed), pending (a check is still to come), not-clean,
-     * not-free-folder, not-harmless, limit, and moved again for a pull
-     * request that changed while it was judged. So not-free-folder,
-     * not-harmless and limit are only ever said of a pull request whose
-     * checks are green.
+     * not-free-folder, not-harmless, limit, and then moved or not-clean
+     * again for a pull request or a branch that changed while it was judged.
+     * So not-free-folder, not-harmless and limit are only ever said of a pull
+     * request whose checks are green.
      */
     async merge({ number, sha } = {}) {
       pullNumber(number);
@@ -671,7 +686,14 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       const where = `${r}/pulls/${number}`;
       let pr = await call('GET', where);
       if (!isFix(pr)) throw fail(409, `#${number} is not a fix of ämtli's: its branch does not begin with ${PREFIX}, or it comes from a fork`);
-      if (pr.state !== 'open') throw fail(409, `#${number} is ${pr.merged_at ? 'merged' : 'closed'} already`);
+      if (pr.state !== 'open') {
+        // A merge whose answer was lost is found here when it is asked for
+        // again, and counted from now on.
+        if (pr.merged_at) remember(number, marker(pr.body)?.key ?? null, Date.parse(pr.merged_at));
+        throw fail(409, `#${number} is ${pr.merged_at ? 'merged' : 'closed'} already`);
+      }
+      // Open, so not merged: a merge that was held to be possible is not.
+      forget(number);
       if (pr.base?.ref !== base) throw fail(409, `#${number} goes into ${brief(pr.base?.ref)}, not into ${base}`);
       const no = (why, detail) => ({ merged: false, why, detail });
       if (pr.head.sha !== sha) return no('moved', `#${number} moved: its head is ${pr.head.sha} now, and the merge was asked for ${sha}.`);
@@ -708,17 +730,23 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       if (change.why) return no('not-harmless', change.why);
       // A rebase lands the commit on what the branch is now. If a file of the
       // fix changed there since, what lands is not what was judged.
+      const staleIn = async at => {
+        if (at.sha === change.parent.sha) return null;
+        const there = await entriesOf(at.tree);
+        return change.files.find(file => !same(there.get(file.path), file.before)) ?? null;
+      };
       const onto = await tip();
-      if (onto.sha !== change.parent.sha) {
-        const there = await entriesOf(onto.tree);
-        const stale = change.files.find(file => !same(there.get(file.path), file.before));
-        if (stale) return no('not-clean', `${base} changed ${brief(stale.path)} after #${number} was written, so the fix has to be written again.`);
-      }
+      const stale = await staleIn(onto);
+      if (stale) return no('not-clean', `${base} changed ${brief(stale.path)} after #${number} was written, so the fix has to be written again.`);
 
       // The paths the tools take, and no others: a manifest in a free folder,
       // plain names all the way down, nothing hidden behind a dot.
       const outside = change.files.find(file => !freeIn.includes(folderOf(file.path)) || !isManifest(short(file.path)));
       if (outside) return no('not-free-folder', `#${number} changes ${brief(outside.path)}, and ämtli merges on its own only manifests under ${root} in ${freeIn.length ? freeIn.join(', ') : 'no folder at all'}, named in plain names and ending in .yaml or .yml.`);
+      // A fix of ämtli's stays in one folder, as fixes_propose and fixes_raise
+      // write it: one app is rolled out, not two at once.
+      const touched = [...new Set(change.files.map(file => folderOf(file.path)))];
+      if (touched.length > 1) return no('not-free-folder', `#${number} changes files in ${touched.length} folders (${touched.join(', ')}), and a fix stays in one.`);
       const found = marker(pr.body);
       if (!found) return no('not-harmless', `#${number} no longer carries the line ämtli writes under a fix, so ämtli does not rule on it.`);
       const harm = found.revertOf === null ? await whyNotHarmless(change) : await whyNotItsUndoing(change, found.revertOf);
@@ -729,10 +757,17 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       if (limit) return no('limit', limit);
 
       // GitHub's merge holds the head to `sha`, but not the branch the pull
-      // request goes into, which can be changed. So the last look at it comes
-      // just before the merge.
+      // request goes into, nor its text, nor what that branch holds. So the
+      // last look at all three comes just before the merge, and what is left
+      // open is the moment between it and GitHub's merge.
       pr = await call('GET', where);
-      if (pr.state !== 'open' || pr.head?.sha !== sha || pr.base?.ref !== base) return no('moved', `#${number} changed while it was being judged.`);
+      const still = marker(pr.body);
+      if (pr.state !== 'open' || pr.head?.sha !== sha || pr.base?.ref !== base || still?.key !== found.key || still?.revertOf !== found.revertOf) {
+        return no('moved', `#${number} changed while it was being judged.`);
+      }
+      const last = await tip();
+      const late = last.sha === onto.sha ? null : await staleIn(last);
+      if (late) return no('not-clean', `${base} changed ${brief(late.path)} while #${number} was being judged, so the fix has to be written again.`);
       let done;
       try {
         done = await call('PUT', `${where}/merge`, { sha, merge_method: 'rebase' });
@@ -741,11 +776,18 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
         // a rule of the branch may stand against it.
         if (err.status === 409) return no('moved', `#${number} moved while it was being merged.`);
         if (err.status === 405) return no('not-clean', told(err.message));
-        throw err;
+        // The answer may have been lost while GitHub merged all the same, so
+        // what happened is read back. Without an answer either, the merge is
+        // counted as done until the pull request is seen open again.
+        const after = await call('GET', where).catch(() => null);
+        if (after?.merged && after.head?.sha === sha) done = { merged: true, sha: after.merge_commit_sha };
+        else {
+          if (!after) remember(number, found.key, now().getTime());
+          throw err;
+        }
       }
       if (!done?.merged) return no('not-clean', `GitHub did not merge #${number}: ${told(done?.message ?? 'it gave no reason')}`);
-      const at = now().getTime();
-      mergedHere.splice(0, mergedHere.length, ...mergedHere.filter(fix => fix.at > at - DAY), { number, key: found.key, at });
+      remember(number, found.key, now().getTime());
       // The branch has done its work. Leaving it is harmless, so this is best effort.
       await call('DELETE', `${r}/git/refs/heads/${encodeURIComponent(pr.head.ref)}`).catch(() => {});
       return { merged: true, number, sha: done.sha };
@@ -913,7 +955,9 @@ export function fixTools(fixes) {
         number: { type: 'integer', minimum: 1 },
         sha: text('The head commit of the fix, in full, as fixes_propose, fixes_raise or fixes_revert answered it.'),
       }, ['number', 'sha']),
-      annotations: write,
+      // It changes what the branch holds and deletes the fix's branch: not
+      // only additive, which is what destructiveHint: false would claim.
+      annotations: { ...write, destructiveHint: true },
       run: a => fixes.merge(a),
     },
     {

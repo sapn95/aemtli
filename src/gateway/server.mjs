@@ -111,11 +111,37 @@ export function createGateway({ command, env = process.env, policy, approvals, a
   }, Math.min(idleMs, 60_000));
   reaper.unref();
 
+  // A session ends once the calls running in it are done, because its
+  // server may be in the middle of a write. Until its process is gone it
+  // still counts against maxSessions: a server that counts on GitHub before
+  // it writes then never has a second process beside it when the number is 1.
+  const ending = new Map();
   function close(id) {
     const s = sessions.get(id);
     if (!s) return;
     sessions.delete(id);
-    s.child.close();
+    const idle = s.calls ? new Promise(resolve => { s.done = resolve; }) : Promise.resolve();
+    const gone = idle.then(() => s.child.close()).finally(() => ending.delete(s));
+    ending.set(s, gone);
+  }
+
+  // A session is made once there is room for its process: past maxSessions
+  // the oldest one is closed first, and waited for. Room is looked for and
+  // taken in one step, with nothing awaited in between, so sessions asked
+  // for at once never pass the number together.
+  async function openSession() {
+    while (sessions.size + ending.size >= maxSessions) {
+      if (sessions.size) close([...sessions.entries()].sort((a, b) => a[1].last - b[1].last)[0][0]);
+      await Promise.race(ending.values());
+    }
+    // A gateway that was told to stop while this one waited starts no
+    // process: nobody would end it.
+    if (closed) throw new Error('the gateway is shutting down');
+    const id = randomUUID();
+    const session = { child: spawnChild(command, childOptions), last: Date.now(), calls: 1, done: null };
+    sessions.set(id, session);
+    session.child.exited.then(() => { if (sessions.get(id) === session) sessions.delete(id); });
+    return [id, session];
   }
 
   function filterTools(tools) {
@@ -224,35 +250,37 @@ export function createGateway({ command, env = process.env, policy, approvals, a
     let created = null;
     if (messages.some(m => m.method === 'initialize')) {
       if (messages.length !== 1) return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'initialize comes alone' } });
-      if (sessions.size >= maxSessions) {
-        const [oldest] = [...sessions.entries()].sort((a, b) => a[1].last - b[1].last);
-        close(oldest[0]);
-      }
-      created = randomUUID();
-      session = { child: spawnChild(command, childOptions), last: Date.now() };
-      sessions.set(created, session);
-      session.child.exited.then(() => sessions.delete(created));
+      [created, session] = await openSession();
     } else {
       if (!sid) return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Mcp-Session-Id is missing' } });
       session = sessions.get(sid);
       if (!session) return json(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'no such session' } });
+      session.calls += 1;
     }
     session.last = Date.now();
 
     const replies = [];
-    for (const message of messages) {
-      if (message.method && message.id !== undefined && message.id !== null) replies.push(await handle(session, message));
-      // A notification gets no answer, so only the harmless ones pass. A
-      // tools/call without an id would otherwise reach the server unpoliced.
-      else if (NOTIFICATIONS.has(message.method)) session.child.notify(message.method, message.params);
-      else if (message.method) log(`dropped notification ${String(message.method).slice(0, 60)}`, { level: 'warn' });
-      // A response from the client would answer a request of ours; we send none.
+    try {
+      for (const message of messages) {
+        if (message.method && message.id !== undefined && message.id !== null) replies.push(await handle(session, message));
+        // A notification gets no answer, so only the harmless ones pass. A
+        // tools/call without an id would otherwise reach the server unpoliced.
+        else if (NOTIFICATIONS.has(message.method)) session.child.notify(message.method, message.params);
+        else if (message.method) log(`dropped notification ${String(message.method).slice(0, 60)}`, { level: 'warn' });
+        // A response from the client would answer a request of ours; we send none.
+      }
+    } finally {
+      session.calls -= 1;
+      if (!session.calls) session.done?.();
     }
-    // A session whose initialize failed is gone before the client learns its id.
-    if (created && replies[0]?.error) close(created);
+    // A session whose initialize failed is gone before the client learns its
+    // id. One that a newer session already closed keeps its id: the client's
+    // next request is then told there is no such session, and it opens one.
+    const failed = Boolean(created && replies[0]?.error);
+    if (failed) close(created);
     // Who came: a job or the chat, by the name the client gives itself.
     else if (created) log(`session for ${String(messages[0].params?.clientInfo?.name ?? 'a client').slice(0, 40)}`, { sessions: sessions.size });
-    const headers = created && sessions.has(created) ? { 'mcp-session-id': created } : {};
+    const headers = created && !failed ? { 'mcp-session-id': created } : {};
     if (!replies.length) {
       res.writeHead(202, headers);
       return res.end();
@@ -392,6 +420,8 @@ export function createGateway({ command, env = process.env, policy, approvals, a
         sessions.delete(id);
         return s.child.close();
       }));
+      // A session on its way out does not wait for its calls any more.
+      await Promise.all([...ending.keys()].map(s => s.child.close()));
     },
   };
 }

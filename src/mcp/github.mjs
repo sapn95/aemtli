@@ -124,7 +124,10 @@ export async function readPages(call, where, pick = page => page) {
   const all = [];
   const join = where.includes('?') ? '&' : '?';
   for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const got = pick(await call('GET', `${where}${join}per_page=${PER_PAGE}&page=${page}`)) ?? [];
+    const got = pick(await call('GET', `${where}${join}per_page=${PER_PAGE}&page=${page}`));
+    // An answer that is not the list it should be is no empty list: a check
+    // that was not read cannot be counted as none.
+    if (!Array.isArray(got)) throw fail(502, `GitHub's answer to ${where.split('?')[0]} is not a list`);
     all.push(...got);
     if (got.length < PER_PAGE) return { items: all, complete: true };
   }
@@ -143,9 +146,10 @@ export async function readChecks(call, base, sha) {
   let total = 0;
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const combined = await call('GET', `${base}/commits/${sha}/status?per_page=${PER_PAGE}&page=${page}`);
-    const some = combined?.statuses ?? [];
+    const some = combined?.statuses;
+    if (!Array.isArray(some)) throw fail(502, `GitHub's answer to the statuses of ${sha} is not a list`);
     statuses.push(...some);
-    total = combined?.total_count ?? statuses.length;
+    total = Number.isInteger(combined.total_count) ? combined.total_count : statuses.length;
     if (some.length < PER_PAGE || statuses.length >= total) break;
   }
   // A check that was not read cannot be called green.
