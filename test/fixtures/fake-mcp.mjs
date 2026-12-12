@@ -40,8 +40,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       calls += 1;
       const { name, arguments: args = {} } = msg.params;
       if (args.crash) process.exit(3);
+      // What a server says last before it dies, without an end of line.
+      if (args.lastWords) return void process.stderr.write(args.lastWords, () => process.exit(3));
       // What a server writes to stderr is its log, which the gateway passes on.
       if (args.stderr) process.stderr.write(`${args.stderr}\n`);
+      // A line it has not ended yet: what it writes next goes on in it.
+      if (args.stderrOpen) process.stderr.write(args.stderrOpen);
       // A tool that takes its time, for a gateway that is told to stop meanwhile.
       if (args.slowMs) return void setTimeout(() => ok({ content: [{ type: 'text', text: `${name} took its time` }] }), Number(args.slowMs));
       // A letter's PDF, as base64: megabytes on one line.

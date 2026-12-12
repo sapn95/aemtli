@@ -718,8 +718,9 @@ blanked, a field called `arguments`, `args`, `params` or `body` is reduced to
 its names and its size, and every string is searched for tokens, passwords
 and credentials in URLs, and cut.
 
-A third-party MCP server's own stderr is passed on, cut at 300 characters a
-line and searched the same way. What such a server prints is up to it.
+A third-party MCP server's own stderr is passed on line by line, searched the
+same way and then cut at 300 characters a line. What such a server prints is
+up to it.
 
 A gateway logs under `GATEWAY_NAME`, or under its pod's name without the
 suffixes Kubernetes adds: `aemtli-mcp-epost-7c9f8d6b5-x2x4q` is `epost`.

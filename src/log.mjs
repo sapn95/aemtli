@@ -52,8 +52,14 @@ export function sizes(value) {
  */
 export function errorOutline(err) {
   const code = err?.code ?? err?.cause?.code ?? err?.status;
-  // The stack's first line repeats the message; the frames are code, not data.
-  const frames = String(err?.stack ?? '').split('\n').filter(line => /^\s+at /.test(line)).join('\n');
+  // The stack begins with the error's name and message; the frames are code,
+  // not data. A message can run over several lines, and one of them may read
+  // like a frame, so what the error says is taken off before the frames are
+  // picked out.
+  const stack = String(err?.stack ?? '');
+  const message = String(err?.message ?? '');
+  const said = stack.indexOf(message);
+  const frames = (said < 0 ? stack : stack.slice(said + message.length)).split('\n').filter(line => /^\s+at /.test(line)).join('\n');
   return {
     name: err?.name ?? 'Error',
     ...(code === undefined ? {} : { code }),

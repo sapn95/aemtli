@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createLogger, sizes, logFormat, gatewayName, errorOutline } from '../src/log.mjs';
 import { blank, redact } from '../src/redact.mjs';
 import { startGateway } from '../src/gateway/server.mjs';
+import { spawnChild } from '../src/gateway/child.mjs';
 import { createModelProxy } from '../src/proxy/model-proxy.mjs';
 import { startServer } from '../src/web/server.mjs';
 import { startNotifyServer } from '../src/web/notify.mjs';
@@ -91,6 +92,18 @@ test('a field that is a secret by its name is blanked, and what a caller handed 
   assert.deepEqual(sizes(undefined), { bytes: 0 });
 });
 
+test('an error that says several lines gives its frames only, also when a line of it reads like one', () => {
+  const { stack } = errorOutline(new Error('could not file the letter\n    at Example_Street 5, 3000 Example_Town'));
+  assert.ok(!stack.includes('Example_Street'), stack);
+  assert.match(stack, /^\s+at .*log\.test\.mjs/, 'where it was thrown is still there');
+  // An error whose words were changed after it was made: the stack does not
+  // hold them, and the frames are picked out of all of it.
+  const changed = new Error('first');
+  assert.match(changed.stack, /^Error: first\n/);
+  changed.message = 'x'.repeat(5000);
+  assert.match(errorOutline(changed).stack, /^\s+at .*log\.test\.mjs/);
+});
+
 test('a string is searched for what looks like a credential, and an error code is left alone', () => {
   const { log, events, text } = capture();
   // The address with a password in it, in parts: a scan would take it for one.
@@ -106,6 +119,35 @@ test('a string is searched for what looks like a credential, and an error code i
   assert.equal(blank('code=ECONNREFUSED status code: 503'), 'code=ECONNREFUSED status code: 503');
   assert.equal(redact('code=abc'), 'code=[blanked]', 'a pod log a model reads loses that too');
   assert.equal(blank('x'.repeat(5000)).length, 2001, 'and a long value is cut');
+});
+
+test('a credential goes whole: a password with an @ in it, a value in quotes with spaces in it', () => {
+  // The addresses in parts again.
+  const login = (scheme, user, password, host) => `${scheme}://${[user, password].join(':')}@${host}`;
+  const mailbox = ['me', 'example.org'].join('@');
+  assert.equal(blank(`GET ${login('https', 'user', [PASSWORD, QUERY].join('@'), 'example.com')}/path`), 'GET https://[blanked]@example.com/path');
+  assert.equal(blank(`to ${login('smtp', mailbox, PASSWORD, 'mail.example.com:587')} now`), 'to smtp://[blanked]@mail.example.com:587 now');
+  assert.equal(blank(`clone https://${PAT}@example.com/repo.git`), 'clone https://[blanked]@example.com/repo.git', 'a token alone before the @');
+  const after = `https://example.com/people/${mailbox} and https://example.com/#${mailbox}`;
+  assert.equal(blank(after), after, 'an @ after the host is no login');
+
+  const phrase = `${PASSWORD} and, ${QUERY}; more`;
+  assert.equal(blank(`{"password": "${phrase}", "user": "me"}`), '{"password": "[blanked]", "user": "me"}');
+  assert.equal(blank(`secret: '${phrase}' user=me`), "secret: '[blanked]' user=me");
+  assert.equal(blank(`token="${PASSWORD}\\" ${QUERY}" user=me`), 'token="[blanked]" user=me', 'past a quote that is escaped');
+  assert.equal(blank(`password="${phrase}\nnext line`), 'password="[blanked]"\nnext line', 'a quote that is never closed ends with its line');
+  assert.equal(blank(`run --password "${phrase}" --verbose`), 'run --password "[blanked]" --verbose');
+  assert.equal(blank(`password=${PASSWORD} user=me, token=${QUERY}&state=1 password=""`), 'password=[blanked] user=me, token=[blanked]&state=1 password=""', 'without quotes it ends as before');
+  assert.equal(redact(`{"api_key": "${phrase}"}`), '{"api_key": "[blanked]"}', 'in a pod log a model reads as well');
+
+  // A long text is cut before it is searched, and that cut does not go
+  // through a word: here it would fall on the @, and with the cookie before
+  // it blanked, the password would be shown whole.
+  const before = `https://${['user', PASSWORD].join(':')}`;
+  const long = `set-cookie: ${'c'.repeat(400 - 13 - before.length)}\n${before}@example.com/api and more`;
+  assert.equal(long.indexOf('@'), 400);
+  assert.equal(blank(long, 100), 'set-cookie: [blanked]\n…');
+  assert.equal(blank(`long ${'y'.repeat(9000)}`, 100), `long ${'y'.repeat(95)}…`, 'a word longer than all that is kept is cut where it is');
 });
 
 test('whatever is handed to it, the logger writes a line and never throws', () => {
@@ -235,7 +277,81 @@ test('through the gateway: a call is logged by its tool, how it went and how lon
   assert.ok(all.some(e => e.approval === approval && e.outcome === 'ok' && e.tool === 'send_thing'));
   const said = all.filter(e => e.source === 'server');
   assert.equal(said[0].message, 'mcp: Authorization: Bearer [blanked] password=[blanked] [a token, blanked]');
-  assert.equal(said[1].message, `mcp: long ${'y'.repeat(295)}`, 'a server that talks a lot is cut at 300 characters a line');
+  assert.equal(said[1].message, `mcp: long ${'y'.repeat(295)}…`, 'a server that talks a lot is cut at 300 characters a line');
+});
+
+/** A logger that keeps its lines like `capture`, and `heard`, which waits for one. */
+function listening() {
+  const kept = capture('mcp-gateway');
+  const waiting = new Set();
+  const log = (message, fields) => {
+    kept.log(message, fields);
+    for (const look of waiting) look();
+  };
+  const heard = pattern => new Promise(resolve => {
+    const look = () => {
+      const found = kept.events().find(e => pattern.test(e.message));
+      if (!found) return;
+      waiting.delete(look);
+      resolve(found);
+    };
+    waiting.add(look);
+    look();
+  });
+  return { ...kept, log, heard };
+}
+
+// These wait for a line and for nothing else, so the time is only for the
+// day one of them does not come.
+test('what an MCP server writes to stderr is put together line by line, searched, and then cut', { timeout: 20_000 }, async t => {
+  const { log, heard, events, text } = listening();
+  const child = spawnChild([process.execPath, FAKE_MCP], { log });
+  t.after(() => child.close());
+  const call = args => child.request('tools/call', { name: 'read_thing', arguments: args });
+
+  // A token in two writes: each half alone is nothing a pattern knows.
+  await call({ stderrOpen: `refreshed with ${PAT.slice(0, 16)}` });
+  await call({ stderr: `${PAT.slice(16)} for an hour` });
+  await heard(/for an hour/);
+  assert.deepEqual(events().map(e => e.message), ['mcp: refreshed with [a token, blanked] for an hour']);
+
+  // An address with a login whose @ is the 301st character: cut first, the
+  // password would stand there whole, with nothing after it to know it by.
+  const before = `https://${['user', PASSWORD].join(':')}`;
+  const lead = 'trying '.repeat(50).slice(0, 299 - before.length);
+  const line = `${lead} ${before}@example.com/api again`;
+  assert.equal(line.indexOf('@'), 300);
+  const shown = `${`${lead} https://[blanked]@example.com/api again`.slice(0, 300)}…`;
+  await call({ stderr: line });
+  assert.equal((await heard(/^mcp: trying /)).message, `mcp: ${shown}`);
+  // The same in a line of ämtli's own logger, which keeps its fields.
+  await call({ stderr: JSON.stringify({ time: AT, level: 'warn', component: 'example', message: line }) });
+  const own = await heard(/^trying /);
+  assert.deepEqual([own.server, own.level, own.message], ['example', 'warn', shown]);
+  assertClean(text(), { PASSWORD, 'the first half': PAT.slice(0, 16), 'the second half': PAT.slice(16) });
+});
+
+test('of a line an MCP server never ends the beginning is taken, and what it says last is not lost', { timeout: 20_000 }, async t => {
+  const { log, heard, events, text } = listening();
+  const child = spawnChild([process.execPath, FAKE_MCP], { log });
+  t.after(() => child.close());
+  const call = args => child.request('tools/call', { name: 'read_thing', arguments: args });
+
+  await call({ stderrOpen: 'y'.repeat(20_000) });
+  await heard(/^mcp: y/);
+  // The rest of that line, however long it gets, and then a line of its own.
+  await call({ stderrOpen: 'z'.repeat(20_000) });
+  await call({ stderr: ` and ${PAT}` });
+  await call({ stderr: 'a line of its own' });
+  await heard(/of its own/);
+  assert.deepEqual(events().map(e => e.message), [`mcp: ${'y'.repeat(300)}…`, 'mcp: a line of its own']);
+
+  // No end of line before it dies: the line is written all the same.
+  const last = listening();
+  const dying = spawnChild([process.execPath, FAKE_MCP], { log: last.log });
+  await assert.rejects(dying.request('tools/call', { name: 'read_thing', arguments: { lastWords: `gave up with password=${PASSWORD}` } }), /the MCP server exited \(3\)/);
+  assert.equal((await last.heard(/gave up/)).message, 'mcp: gave up with password=[blanked]');
+  assertClean(text() + last.text(), { PASSWORD, PAT });
 });
 
 test('through the gateway to a server of ämtli\'s own: its lines keep their fields and name the server', async () => {
