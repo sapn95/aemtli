@@ -105,6 +105,25 @@ test('reads pass through, the server keeps its credentials, the gateway its own 
     assert.match(text, /^read_thing \{"id":"7"\} call 1 secret=s3cret admin=none account=none$/);
   }));
 
+test('GATEWAY_MAX_SESSIONS: a new session closes the oldest one past the number', () =>
+  withGateway(async ({ rpc, open, lines }) => {
+    const first = await open();
+    assert.equal((await rpc('tools/list', {}, first)).status, 200);
+    const second = await open();
+    assert.equal((await rpc('tools/list', {}, first)).status, 404, 'the first session is gone');
+    assert.equal((await rpc('tools/list', {}, second)).status, 200);
+    assert.ok(lines.some(line => /session for test/.test(line)));
+  }, { env: { GATEWAY_MAX_SESSIONS: '1' } }));
+
+test('without GATEWAY_MAX_SESSIONS, eight sessions live side by side', () =>
+  withGateway(async ({ rpc, open }) => {
+    const sids = [];
+    for (let i = 0; i < 8; i += 1) sids.push(await open());
+    for (const sid of sids) assert.equal((await rpc('tools/list', {}, sid)).status, 200);
+    await open();
+    assert.equal((await rpc('tools/list', {}, sids[0])).status, 404, 'the ninth closes the oldest');
+  }));
+
 test('a call is held for its arguments, and the tool says when', () =>
   withGateway(async ({ rpc, open, admin }) => {
     const sid = await open();
@@ -299,6 +318,9 @@ test('a gateway will not start half configured', async () => {
   await assert.rejects(startGateway(base), /at least 16 characters/);
   await assert.rejects(startGateway({ ...base, GATEWAY_ACCOUNT: '{"login":"login"}' }), /GATEWAY_ACCOUNT/);
   writeFileSync(join(dir, 't'), 'a-token-long-enough-for-the-gateway');
+  for (const bad of ['0', '100', 'x', '1.5', ' 1', '-1']) {
+    await assert.rejects(startGateway({ ...base, GATEWAY_MAX_SESSIONS: bad }), /GATEWAY_MAX_SESSIONS must be a whole number from 1 to 99/, bad);
+  }
   // An agent must not reach the login: the policy has to deny it.
   await assert.rejects(startGateway({ ...base, GATEWAY_ACCOUNT: '{"status":{"tool":"verify"},"login":{"tool":"x"}}' }), /names verify, which the policy must deny/);
   writeFileSync(join(dir, 'p'), 'allow: [x]\ndeny: [verify]');

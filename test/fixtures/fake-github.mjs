@@ -229,8 +229,10 @@ export function fakeGitHub({ repo = 'example/gitops', branch = 'main', files = {
     ['DELETE', /^\/git\/refs\/heads\/(.+)$/, ([name]) => (branches.delete(decodeURIComponent(name)) ? answer(204) : answer(422, { message: 'Reference does not exist' }))],
     ['GET', /^\/pulls$/, (_, query) => {
       const state = query.get('state') ?? 'open';
+      // GitHub takes the head as "owner:branch", the owner of the fork where it is one.
+      const head = query.get('head');
       const by = query.get('sort') === 'updated' ? 'updated' : 'created';
-      const listed = pulls.filter(pr => state === 'all' || pr.state === state).sort((a, b) => (a[by] < b[by] ? -1 : a[by] > b[by] ? 1 : a.number - b.number));
+      const listed = pulls.filter(pr => (state === 'all' || pr.state === state) && (!head || head === `${(pr.fork || repo).split('/')[0]}:${pr.head}`)).sort((a, b) => (a[by] < b[by] ? -1 : a[by] > b[by] ? 1 : a.number - b.number));
       if ((query.get('direction') ?? 'desc') === 'desc') listed.reverse();
       return answer(200, page(listed, query).map(pr => shown(pr, false)));
     }],

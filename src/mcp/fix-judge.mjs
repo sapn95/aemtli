@@ -351,7 +351,10 @@ function standing(knob, source) {
  */
 function whyAboveLimit(knobs, knob, source) {
   const other = knob.side && partner(knobs, knob);
-  if (!other) return null;
+  // A request is held to a limit that may stand elsewhere: in the base a
+  // patch is laid over, or in a LimitRange of the namespace. So it goes up
+  // on its own only where its limit stands beside it.
+  if (!other) return knob.side === 'requests' ? `no limit for ${knob.resource} stands beside the request, so a raised request cannot be held to one here` : null;
   const [request, limit] = (knob.side === 'requests' ? [knob, other] : [other, knob]).map(k => standing(k, source));
   if (!request || !limit) return `the request and the limit for ${knob.resource} cannot be compared`;
   return request.value > limit.value ? `the request for ${knob.resource} would stand above its limit` : null;
@@ -368,6 +371,7 @@ function upTo(knob, knobs, source, shared) {
   if (!now) return null;
   let most = least(now.value * 2n, amount(knob.kind, knob.cap).value);
   const other = knob.side && partner(knobs, knob);
+  if (knob.side === 'requests' && !other) return null;
   if (other) {
     const beside = standing(other, source);
     if (!beside) return null;
@@ -416,7 +420,7 @@ function compare(a, b, path, found) {
 }
 
 /** Why a file is not one this judge rules on, by its name alone, or null. */
-function whyNotAManifest(path) {
+export function whyNotAManifest(path) {
   const name = String(path).split('/').pop();
   if (!/\.ya?ml$/.test(name)) return 'it is not a YAML file';
   if (/^kustomization\.ya?ml$/i.test(name)) return 'it is a kustomization, which says what is deployed at all';

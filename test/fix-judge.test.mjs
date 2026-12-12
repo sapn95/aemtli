@@ -717,10 +717,17 @@ test('a request does not end up above its limit', () => {
   const wide = swap(DEPLOY, 'memory: 64Mi ', 'memory: |\n                64Mi #');
   assert.equal(yamlProblem(wide), null);
   refused(wide, swap(wide, 'memory: 48Mi', 'memory: 64Mi'), /the request and the limit for memory cannot be compared/);
-  // A request without a limit, and a limit without a request, have nothing to stand above.
+  // A limit without a request has nothing to stand above it. A request
+  // without a limit beside it is held: its limit may stand in the base a
+  // patch is laid over, or in a LimitRange of the namespace.
   const unbound = swap(DEPLOY, '              cpu: "1"\n', '');
-  harmless(unbound, swap(unbound, 'cpu: 0.5', 'cpu: 1'));
+  refused(unbound, swap(unbound, 'cpu: 0.5', 'cpu: 1'), /requests\.cpu: no limit for cpu stands beside the request, so a raised request cannot be held to one here$/);
   harmless(CRON, swap(CRON, 'memory: 256Mi', 'memory: 512Mi'));
+  // A strategic merge patch that carries only the request, as kustomize lays
+  // it over a base that has the limit.
+  const patch = 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: podinfo\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            requests:\n              memory: 200Mi\n';
+  refused(patch, patch.replace('200Mi', '256Mi'), /requests\.memory: no limit for memory stands beside the request/);
+  assert.deepEqual(readDocuments(patch).documents[0].knobs.map(k => [k.at, k.upTo]), [['spec.template.spec.containers[0].resources.requests.memory', null]]);
   // Raising a limit under a request that is already too high does not hide it.
   const upside = swap(DEPLOY, 'memory: 48Mi', 'memory: 200Mi');
   refused(upside, swap(upside, 'memory: 64Mi ', 'memory: 128Mi '), /the request for memory would stand above its limit/);

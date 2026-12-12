@@ -414,9 +414,14 @@ export async function startGateway(env = process.env, { version = '0', log = con
   const account = parseAccount(env.GATEWAY_ACCOUNT);
   const approvals = createApprovals({ dir: `${env.STATE_DIR ?? '/state'}/approvals` });
   // The server gets the gateway's environment minus the gateway's own settings.
-  const own = new Set(['MCP_COMMAND', 'POLICY_FILE', 'ADMIN_TOKEN_FILE', 'STATE_DIR', 'PORT', 'ADMIN_PORT', 'HOST', 'GATEWAY_ACCOUNT', 'GATEWAY_NAME', 'STOP_GRACE_SECONDS']);
+  // Each session has a server process of its own. A server that counts on
+  // GitHub before it writes wants one at a time, and a heavy one the memory
+  // of a few.
+  const sessions = env.GATEWAY_MAX_SESSIONS;
+  if (sessions !== undefined && sessions !== '' && !/^[1-9][0-9]?$/.test(sessions)) throw new Error('GATEWAY_MAX_SESSIONS must be a whole number from 1 to 99');
+  const own = new Set(['MCP_COMMAND', 'POLICY_FILE', 'ADMIN_TOKEN_FILE', 'STATE_DIR', 'PORT', 'ADMIN_PORT', 'HOST', 'GATEWAY_ACCOUNT', 'GATEWAY_NAME', 'GATEWAY_MAX_SESSIONS', 'STOP_GRACE_SECONDS']);
   const childEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !own.has(k)));
-  const gateway = createGateway({ command, env: childEnv, policy, approvals, adminToken, account, version, log });
+  const gateway = createGateway({ command, env: childEnv, policy, approvals, adminToken, account, version, log, ...(sessions ? { maxSessions: Number(sessions) } : {}) });
   const host = env.HOST ?? '0.0.0.0';
   const listen = (handler, port) => new Promise((resolve, reject) => {
     const server = createServer((req, res) => handler(req, res).catch(err => {

@@ -44,7 +44,10 @@ base `ref=` in homelab-gitops.
   but `/healthz` is behind Cloudflare Access, which the server checks again.
 - A tool that acts outward (sends, pays, deletes, merges) is held by its
   gateway for the owner's decision; the policy file in the deployment says
-  which. A new MCP server lists its tools with `readOnlyHint` where true.
+  which. The one exception is `fixes_merge`: its server merges only what it
+  proves harmless itself (README, "Fixes through git"), so a deployment may
+  let it run. `github_merge` stays held. A new MCP server lists its tools
+  with `readOnlyHint` where true.
 - A log line is `log(message, fields)` (`src/log.mjs`): names, codes and
   sizes, never a secret, a letter's text or the value of a tool's argument.
   A new path that logs gets a case in `test/log.test.mjs`, which walks each
