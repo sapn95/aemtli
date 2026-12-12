@@ -19,6 +19,11 @@
 // a Deployment that stays unavailable, and pods that are replaced again and
 // again, which no single look at the cluster can see (findChurn).
 //
+// The answer also lists the containers that were killed for memory in the
+// last day (findOutOfMemory). That is no problem to push, since such a
+// container may be running well again. It is what a memory limit is raised
+// from.
+//
 // Where the deployment names a log store (CLUSTER_LOGS_URL), its lines can
 // be searched too, which is how the log of a pod that is gone is read.
 //
@@ -69,6 +74,10 @@ const CHURN_WINDOW_MS = 60 * 60_000;
 // one each: a descheduler and a scheduler that disagree move everything.
 const CHURN_CLUSTER = 3;
 const CHURN_KINDS = new Set(['Deployment', 'StatefulSet', 'DaemonSet']);
+// A container that was killed for memory is listed for this long, and this
+// many of them are, the newest.
+const OOM_WINDOW_MS = 24 * 60 * 60_000;
+const OOM_LISTED = 20;
 // A pod's replacement is made in the second the pod is taken, and the
 // Deployment says a moment earlier or later that it is unavailable. Within
 // this much of each other the two are one event.
@@ -399,6 +408,48 @@ export function underChurn(problems, churn) {
     const under = open.has(`churn/${id}`) ? `churn/${id}` : open.has('churn/cluster') ? 'churn/cluster' : null;
     return under ? { ...p, under } : p;
   });
+}
+
+/**
+ * The containers that were killed for memory in the last day: one entry for
+ * each container of each owner, its newest kill, the newest first. A kill is
+ * read from where a container's end stands: its last state when it was
+ * started again, its state when it was not, as in a Job's pod. Init
+ * containers count, and so do pods that have ended. A Job's pod belongs to
+ * the CronJob that made the Job, if one did.
+ *
+ * None of it is a problem: the container may be running well again. It is
+ * what a memory limit is raised from. Pure, like findProblems.
+ */
+export function findOutOfMemory({ pods = [], replicaSets = [], jobs = [] }, now) {
+  const newest = new Map();
+  for (const pod of pods) {
+    const namespace = pod.metadata.namespace;
+    let owner = ownerOf(pod, replicaSets);
+    if (owner.kind === 'Job') {
+      const job = jobs.find(j => j.metadata.namespace === namespace && j.metadata.name === owner.name);
+      const cron = (job?.metadata.ownerReferences ?? []).find(r => r.kind === 'CronJob');
+      if (cron) owner = { kind: 'CronJob', name: cron.name };
+    }
+    for (const container of [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])]) {
+      for (const ended of [container.state?.terminated, container.lastState?.terminated]) {
+        const time = Date.parse(ended?.finishedAt ?? '');
+        if (ended?.reason !== 'OOMKilled' || !Number.isFinite(time) || now - time >= OOM_WINDOW_MS) continue;
+        const key = `oom/${namespace}/${owner.kind}/${owner.name}/${container.name}`;
+        if (time <= (newest.get(key)?.time ?? -Infinity)) continue;
+        newest.set(key, {
+          time,
+          entry: { key, kind: owner.kind, namespace, name: owner.name, pod: pod.metadata.name, container: container.name, at: ended.finishedAt, restarts: container.restartCount ?? 0 },
+        });
+      }
+    }
+  }
+  // Two kills of one second stand in the order of their keys, so the list
+  // is the same from one look to the next.
+  return [...newest.values()]
+    .sort((a, b) => b.time - a.time || (a.entry.key < b.entry.key ? -1 : 1))
+    .slice(0, OOM_LISTED)
+    .map(n => n.entry);
 }
 
 /**
@@ -761,8 +812,9 @@ export function createCluster({
   return {
     /**
      * Everything that is wrong now, each with its key and the handgrip that
-     * may help. `seen` is what the last answer handed out under that name:
-     * with it, pods that were replaced between two looks are counted.
+     * may help, and the containers that were killed for memory in the last
+     * day. `seen` is what the last answer handed out under that name: with
+     * it, pods that were replaced between two looks are counted.
      */
     async health({ seen } = {}) {
       // Longhorn is read in its own namespace only: that is all the role
@@ -789,6 +841,9 @@ export function createCluster({
       ];
       return {
         problems,
+        // Next to the problems, and none of them: the watch pushes every
+        // problem, and a container that was killed may be running well again.
+        outOfMemory: findOutOfMemory({ pods, replicaSets, jobs }, at),
         looked: { apps: apps.length, deployments: deployments.length, pods: pods.length, cronJobs: cronJobs.length, nodes: nodes.length, externalSecrets: externalSecrets.length, volumes: volumes.length, backups: backups.length, probes: looked.length },
         seen: churn.seen,
       };
@@ -937,7 +992,7 @@ export function clusterTools(cluster) {
   const read = { readOnlyHint: true };
   const heal = { readOnlyHint: false, destructiveHint: false, idempotentHint: false };
   return [
-    { name: 'cluster_health', description: 'What is wrong in the cluster now: Argo CD apps that stay degraded or progressing, or are out of sync, pods that crash or cannot start, workloads whose pods keep being replaced (churn), CronJobs whose last run failed or that missed their runs, nodes under pressure or fewer than three etcd members ready, ExternalSecrets not ready, Longhorn volumes degraded or faulted or without a backup in 36 hours, addresses in CLUSTER_PROBES that do not answer (one marked optional with a leading ? may stay silent, but not answer with a 5xx). Each problem has a stable key and, where one may help, a remedy (restart, rerun, refresh, resync). The answer carries "seen": hand it back with the next call, and pods replaced between the two are counted.', inputSchema: obj({ seen: { type: 'object', description: 'The "seen" of the last answer.' } }), annotations: read, run: a => cluster.health(a) },
+    { name: 'cluster_health', description: 'What is wrong in the cluster now: Argo CD apps that stay degraded or progressing, or are out of sync, pods that crash or cannot start, workloads whose pods keep being replaced (churn), CronJobs whose last run failed (with "reason", why Kubernetes gave up on the Job, such as DeadlineExceeded, BackoffLimitExceeded or PodFailurePolicy) or that missed their runs, nodes under pressure or fewer than three etcd members ready, ExternalSecrets not ready, Longhorn volumes degraded or faulted or without a backup in 36 hours, addresses in CLUSTER_PROBES that do not answer (one marked optional with a leading ? may stay silent, but not answer with a 5xx). Each problem has a stable key and, where one may help, a remedy (restart, rerun, refresh, resync). The answer carries "seen": hand it back with the next call, and pods replaced between the two are counted. It also lists the containers that were killed for memory in the last 24 hours ("outOfMemory": owner, pod, container, when and how many restarts, the newest kill of each, newest first, at most 20). Those are no problems: the container may be running well again.', inputSchema: obj({ seen: { type: 'object', description: 'The "seen" of the last answer.' } }), annotations: read, run: a => cluster.health(a) },
     { name: 'cluster_logs', description: 'The last lines of a pod\'s log, or of the newest pod of a Job or Deployment. previous: the container before its last restart. Tokens and passwords are blanked.', inputSchema: obj({ namespace: NS, pod: { type: 'string' }, job: { type: 'string' }, deployment: { type: 'string' }, container: { type: 'string' }, previous: { type: 'boolean' }, lines: { type: 'integer', minimum: 1, maximum: 500 } }, ['namespace']), annotations: read, run: a => cluster.logs(a) },
     { name: 'cluster_events', description: 'The warnings Kubernetes noted in a namespace, newest first, optionally for one object by name.', inputSchema: obj({ namespace: NS, name: { type: 'string' } }, ['namespace']), annotations: read, run: a => cluster.events(a) },
     // Only where a log store is set up (CLUSTER_LOGS_URL).

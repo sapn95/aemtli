@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { setImmediate } from 'node:timers';
-import { findProblems, findChurn, underChurn, redact, createCluster, createKubeApi, clusterTools, namespaces } from '../src/mcp/cluster.mjs';
+import { findProblems, findChurn, underChurn, findOutOfMemory, redact, createCluster, createKubeApi, clusterTools, namespaces } from '../src/mcp/cluster.mjs';
 
 const NOW = Date.parse('2026-10-18T12:00:00Z');
 const ago = minutes => new Date(NOW - minutes * 60_000).toISOString();
@@ -276,8 +276,9 @@ test('health reads every list, takes a missing kind as none, and looks at the pu
   };
   const probes = ['https://up.example/healthz', 'https://bad.example', 'https://down.example', '?http://down.example:11434/away', '?http://bad.example:11434/broken'];
   const cluster = createCluster({ api, probes, fetchImpl, now: () => new Date(NOW) });
-  const { problems, looked } = await cluster.health();
+  const { problems, looked, outOfMemory } = await cluster.health();
   assert.deepEqual(looked, { apps: 0, deployments: 0, pods: 0, cronJobs: 0, nodes: 1, externalSecrets: 0, volumes: 0, backups: 0, probes: 5 });
+  assert.deepEqual(outOfMemory, [], 'no container was killed for memory, and the list says so');
   // The optional address that does not answer is quiet; the one that answers
   // with a 5xx is a problem under its URL without the ?.
   assert.deepEqual(problems.map(p => p.summary), ['Node pi is not ready', 'https://bad.example: answered 502', 'https://down.example: ECONNREFUSED', 'http://bad.example:11434/broken: answered 502']);
@@ -545,10 +546,13 @@ test('a CronJob problem says why Kubernetes gave up, when the last good run was 
       cron('never', '10 2 * * *', undefined, { creationTimestamp: '2026-10-16T09:00:00Z' }),
       cron('late', '0 * * * *', '2026-10-18T07:00:40Z'),
       cron('often', '*/5 * * * *', undefined, { creationTimestamp: '2026-10-17T00:00:00Z' }),
+      cron('slow', '10 2 * * *', '2026-10-16T02:10:49Z'),
     ],
     jobs: [
       failed('nightly-3', 'nightly', '2026-10-18T02:10:00Z', 'BackoffLimitExceeded', '2026-10-18T02:10:01Z'),
       failed('nightly-2', 'nightly', '2026-10-17T02:10:00Z', 'BackoffLimitExceeded'),
+      failed('slow-2', 'slow', '2026-10-18T02:10:00Z', 'DeadlineExceeded'),
+      failed('slow-1', 'slow', '2026-10-17T02:10:00Z', 'BackoffLimitExceeded'),
       failed('said-so-2', 'said-so', '2026-10-18T02:10:00Z', 'PodFailurePolicy'),
       failed('never-1', 'never', '2026-10-18T02:10:00Z'),
     ],
@@ -566,6 +570,9 @@ test('a CronJob problem says why Kubernetes gave up, when the last good run was 
   });
   // A pod that ended with a code the Job's policy names: the chore failed and said so.
   assert.deepEqual([by['said-so'].reason, by['said-so'].missedRuns, by['said-so'].startedAt], ['PodFailurePolicy', 1, '2026-10-18T02:10:00Z']);
+  // The reason is the last run's. It ran out of time; the run before it lost
+  // its pods, which is not what a longer deadline is given for.
+  assert.deepEqual([by.slow.reason, by.slow.failedRuns, by.slow.job], ['DeadlineExceeded', 2, 'slow-2']);
   // Never a good run: nothing to name, and the runs count from its birth.
   assert.deepEqual(['reason' in by.never, 'lastSuccess' in by.never, by.never.missedRuns], [false, false, 2]);
   // Not failed, only missing: the same two facts.
@@ -953,6 +960,117 @@ test('churn explains a Deployment that lost its pod when one was taken, and noth
   // Without churn nothing is touched.
   const quiet = findChurn(together(churning('calm', 2)), undefined, NOW);
   assert.equal(underChurn(problems, quiet), problems);
+});
+
+/** A time as Kubernetes writes it, to the second. */
+const stamped = minutes => ago(minutes).replace('.000Z', 'Z');
+const killed = minutes => ({ terminated: { reason: 'OOMKilled', exitCode: 137, finishedAt: stamped(minutes) } });
+const ended = (reason, minutes) => ({ terminated: { reason, exitCode: reason === 'Completed' ? 0 : 1, finishedAt: stamped(minutes) } });
+/** A container's status: how it stands, how it ended the time before, and how often it was started again. */
+const box = (name, { state = { running: {} }, before, restarts = 0 } = {}) => ({ name, restartCount: restarts, state, ...(before ? { lastState: before } : {}) });
+const holds = (name, owner, containers, { namespace = 'apps', phase = 'Running', init } = {}) => ({
+  ...meta(name, namespace, { ownerReferences: owner ? [{ kind: owner[0], name: owner[1], controller: true }] : undefined }),
+  status: { phase, containerStatuses: containers, ...(init ? { initContainerStatuses: init } : {}) },
+});
+
+test('a container killed for memory in the last day is listed once, under the workload or the CronJob it belongs to', () => {
+  const replicaSets = [set('web-7f', 'web', 60 * 24)];
+  const jobs = [
+    job('nightly-1', 'nightly', 'failed', 60 * 9, 'chores'),
+    // A Job nobody made on a schedule, and one that has the name of the
+    // CronJob's Job in another namespace and belongs to something else.
+    meta('once', 'chores'),
+    meta('nightly-1', 'apps', { ownerReferences: [{ kind: 'Workflow', name: 'flow' }] }),
+    meta('twice', 'chores'),
+  ];
+  const pods = [
+    // Three pods of one Deployment whose container was killed. Each was
+    // started again and runs: the kill stands in its last state. The newest
+    // is listed, wherever in the list it comes.
+    holds('web-7f-c', ['ReplicaSet', 'web-7f'], [box('app', { before: killed(120), restarts: 9 }), box('other', { before: ended('Error', 10), restarts: 1 })]),
+    holds('web-7f-a', ['ReplicaSet', 'web-7f'], [box('app', { before: killed(30), restarts: 3 }), box('sidecar')]),
+    // Another container of the same Deployment is an entry of its own.
+    holds('web-7f-b', ['ReplicaSet', 'web-7f'], [box('app', { before: killed(90), restarts: 1 }), box('sidecar', { before: killed(200), restarts: 2 })]),
+    // A Job's pod is not started again: the kill is how it stands, and the
+    // pod has ended. It is listed under the CronJob that made the Job.
+    holds('nightly-1-x', ['Job', 'nightly-1'], [box('backup', { state: killed(60 * 9) })], { namespace: 'chores', phase: 'Failed' }),
+    holds('nightly-1-y', ['Job', 'nightly-1'], [box('main', { state: killed(60 * 10) })], { phase: 'Failed' }),
+    // An init container, in a pod that made it on the second try and is done.
+    holds('once-x', ['Job', 'once'], [box('main', { state: ended('Completed', 50) })], {
+      namespace: 'chores', phase: 'Succeeded', init: [box('fetch', { state: ended('Completed', 55), before: killed(58), restarts: 1 })],
+    }),
+    // Killed, started again and killed again: the later of the two.
+    holds('twice-x', ['Job', 'twice'], [box('main', { state: killed(15), before: killed(20), restarts: 1 })], { namespace: 'chores', phase: 'Failed' }),
+    // A pod of its own.
+    holds('alone', undefined, [box('c', { before: killed(5), restarts: 7 })]),
+    // A day ago to the minute is no longer the last day; a minute less is.
+    holds('db-0', ['StatefulSet', 'db'], [box('early', { before: killed(60 * 24), restarts: 1 }), box('late', { before: killed(60 * 24 - 1), restarts: 1 })]),
+    // A kill without a time that can be read is not placed in the last day.
+    holds('odd-0', ['StatefulSet', 'odd'], [
+      box('soon', { before: { terminated: { reason: 'OOMKilled', finishedAt: 'soon' } } }),
+      box('never', { before: { terminated: { reason: 'OOMKilled', finishedAt: null } } }),
+      box('nothing', { before: { terminated: { reason: 'OOMKilled' } } }),
+    ]),
+    // A pod that has not said anything about itself yet.
+    meta('fresh', 'apps'),
+  ];
+  const entry = (namespace, kind, name, container, pod, minutes, restarts) => ({
+    key: `oom/${namespace}/${kind}/${name}/${container}`, kind, namespace, name, pod, container, at: stamped(minutes), restarts,
+  });
+  assert.deepEqual(findOutOfMemory({ pods, replicaSets, jobs }, NOW), [
+    entry('apps', 'Pod', 'alone', 'c', 'alone', 5, 7),
+    entry('chores', 'Job', 'twice', 'main', 'twice-x', 15, 1),
+    entry('apps', 'Deployment', 'web', 'app', 'web-7f-a', 30, 3),
+    entry('chores', 'Job', 'once', 'fetch', 'once-x', 58, 1),
+    entry('apps', 'Deployment', 'web', 'sidecar', 'web-7f-b', 200, 2),
+    entry('chores', 'CronJob', 'nightly', 'backup', 'nightly-1-x', 60 * 9, 0),
+    entry('apps', 'Job', 'nightly-1', 'main', 'nightly-1-y', 60 * 10, 0),
+    entry('apps', 'StatefulSet', 'db', 'late', 'db-0', 60 * 24 - 1, 1),
+  ]);
+  // The time is the one Kubernetes wrote, as it wrote it.
+  assert.equal(findOutOfMemory({ pods, replicaSets, jobs }, NOW)[0].at, '2026-10-18T11:55:00Z');
+  // Nothing to look at is nothing found.
+  assert.deepEqual(findOutOfMemory({}, NOW), []);
+});
+
+test('of the containers killed for memory the newest twenty are listed, newest first', () => {
+  // Twenty-five pods, the one killed longest ago first.
+  const pods = Array.from({ length: 25 }, (_, i) => holds(`p${i}`, undefined, [box('c', { before: killed(100 - i) })]));
+  const listed = findOutOfMemory({ pods }, NOW);
+  assert.deepEqual(listed.map(o => o.name), Array.from({ length: 20 }, (_, i) => `p${24 - i}`));
+  // Two that were killed in the same second stand in the order of their keys, however they are listed.
+  const same = ['b', 'a', 'c'].map(name => holds(name, undefined, [box('c', { before: killed(7) })]));
+  assert.deepEqual(findOutOfMemory({ pods: same }, NOW).map(o => o.key), ['oom/apps/Pod/a/c', 'oom/apps/Pod/b/c', 'oom/apps/Pod/c/c']);
+});
+
+test('health lists what was killed for memory next to the problems, and makes no problem of it', async () => {
+  const { api } = fakeApi({
+    'GET /apis/apps/v1/deployments': { items: [] },
+    'GET /apis/apps/v1/replicasets': { items: [set('web-7f', 'web', 60 * 24)] },
+    'GET /api/v1/pods': {
+      items: [
+        // Runs again since it was killed, and the Job was done by a second pod.
+        holds('web-7f-a', ['ReplicaSet', 'web-7f'], [box('app', { before: killed(30), restarts: 3 })]),
+        holds('nightly-1-x', ['Job', 'nightly-1'], [box('backup', { state: killed(60 * 9) })], { namespace: 'chores', phase: 'Failed' }),
+      ],
+    },
+    'GET /apis/batch/v1/cronjobs': { items: [{ ...meta('nightly', 'chores'), spec: { schedule: '10 2 * * *' }, status: { lastSuccessfulTime: ago(60 * 9) } }] },
+    'GET /apis/batch/v1/jobs': { items: [job('nightly-1', 'nightly', 'complete', 60 * 9 + 5, 'chores')] },
+    'GET /api/v1/nodes': { items: [{ ...meta('pi', undefined), status: { conditions: [cond('Ready', 'True')] } }] },
+  });
+  const cluster = createCluster({ api, now: () => new Date(NOW) });
+  const answer = await cluster.health();
+  // The watch pushes every problem, and nothing here is wrong now.
+  assert.deepEqual(answer.problems, []);
+  assert.deepEqual(answer.outOfMemory, [
+    { key: 'oom/apps/Deployment/web/app', kind: 'Deployment', namespace: 'apps', name: 'web', pod: 'web-7f-a', container: 'app', at: stamped(30), restarts: 3 },
+    { key: 'oom/chores/CronJob/nightly/backup', kind: 'CronJob', namespace: 'chores', name: 'nightly', pod: 'nightly-1-x', container: 'backup', at: stamped(60 * 9), restarts: 0 },
+  ]);
+  // The tool hands the list out with the rest, and says what it is.
+  const tool = clusterTools(cluster).find(t => t.name === 'cluster_health');
+  assert.deepEqual(Object.keys(await tool.run({})), ['problems', 'outOfMemory', 'looked', 'seen']);
+  assert.match(tool.description, /"outOfMemory"/);
+  assert.match(tool.description, /"reason"/);
 });
 
 test('health hands out its memory, takes it back, and so sees the churn no single look shows', async () => {

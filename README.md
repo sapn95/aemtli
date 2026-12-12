@@ -591,11 +591,13 @@ lasts:
   replicas, is never called so and is not reported here;
 - a workload whose pods keep being replaced (see below);
 - a CronJob whose last run failed, or that missed two runs in a row. The
-  problem says why Kubernetes gave up on the Job (`reason`), when the last
-  good run was (`lastSuccess`) and how many runs are missing since
-  (`missedRuns`, counted up to 100). A run counts as missing once it is an
-  hour late, or as soon as its Job has failed. The count is left out for a
-  schedule it cannot be made from, such as one that names a day or a month;
+  problem says why Kubernetes gave up on the last Job (`reason`, such as
+  `DeadlineExceeded`, `BackoffLimitExceeded` or `PodFailurePolicy`, and left
+  out when the Job gives none), when the last good run was (`lastSuccess`)
+  and how many runs are missing since (`missedRuns`, counted up to 100). A
+  run counts as missing once it is an hour late, or as soon as its Job has
+  failed. The count is left out for a schedule it cannot be made from, such
+  as one that names a day or a month;
 - a node that is not ready or under disk, memory or PID pressure;
 - fewer than three ready nodes with the role `node-role.kubernetes.io/etcd`,
   if any node has it (a cluster on SQLite has none and is not judged);
@@ -625,6 +627,18 @@ problem of the cluster (`churn/cluster`), and each of them carries
 pods was replaced, or had one replaced since, carries `under` too, so a
 watch can say one thing once. One whose last replacement was earlier is down
 for a reason of its own and carries none.
+
+`cluster_health` also lists the containers that were killed for memory in
+the last 24 hours (`outOfMemory`). The list stands next to the problems and
+adds none to them: a container that was killed may be running well again,
+and a watch pushes every problem. Each entry has a `key`
+(`oom/<namespace>/<kind>/<name>/<container>`), the `kind`, `namespace` and
+`name` of the workload, the `pod`, the `container`, the time of the kill
+(`at`) and how often the container was started again (`restarts`). A
+container of a workload is listed once, with its newest kill, the newest
+first and 20 at most. A Job's pod stands under the CronJob that made the
+Job. Init containers count, and so do pods that have ended. The list shows
+where a memory limit is too low.
 
 Where a handgrip may help, the problem names it, and a tool does it:
 `cluster_restart` restarts a Deployment whose pods crash, `cluster_rerun`
