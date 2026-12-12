@@ -2,6 +2,7 @@
 // as the MCP stdio transport defines it. The gateway starts one per client
 // session and one per approved call, so sessions never share state.
 import { spawn } from 'node:child_process';
+import { blank } from '../redact.mjs';
 
 // The longest line a server may answer with. It is a guard against a server
 // that never stops talking, not a size for the answers themselves: a letter's
@@ -12,6 +13,10 @@ import { spawn } from 'node:child_process';
 // own memory limit is what this has to fit under.
 const MAX_LINE = 24 * 1024 * 1024;
 const MB = Math.round(MAX_LINE / 1024 / 1024);
+// The most of one line of stderr that is put together before it is looked
+// at. Of a line a server never ends, the beginning is taken and the rest
+// dropped.
+const MAX_STDERR_LINE = 16_384;
 
 /**
  * A line of stderr that ämtli's own logger wrote, as its message and fields,
@@ -19,11 +24,11 @@ const MB = Math.round(MAX_LINE / 1024 / 1024);
  * time is the gateway's own.
  */
 function ownLine(line) {
-  if (!line.startsWith('{"time":') || line.length > 16_384) return null;
+  if (!line.startsWith('{"time":') || line.length > MAX_STDERR_LINE) return null;
   try {
     const { time, level, component, message, ...fields } = JSON.parse(line);
     if (typeof time !== 'string' || typeof component !== 'string' || typeof message !== 'string') return null;
-    return { message: message.slice(0, 300), fields: { ...fields, server: component, level } };
+    return { message: blank(message, 300), fields: { ...fields, server: component, level } };
   } catch {
     return null;
   }
@@ -64,15 +69,36 @@ export function spawnChild(command, { env = process.env, timeoutMs = 120_000, lo
   // stderr is the server's own log. Kept short: it can echo what it handles.
   // A server of ämtli's own writes the same lines as the gateway does (see
   // log.mjs), and those keep their fields instead of becoming one string.
+  // A line is searched for credentials before it is cut, not after: the cut
+  // could go through one and leave half.
+  const said = line => {
+    if (!line.trim()) return;
+    const own = ownLine(line);
+    if (own) log(own.message, own.fields);
+    else log(`mcp: ${blank(line, 300)}`, { source: 'server' });
+  };
+  // It comes in pieces that end anywhere, so a line is put together before
+  // it is looked at: a token in two pieces is two halves no pattern knows.
+  let rest = '';
+  // True inside a line whose beginning was taken for being too long.
+  let dropping = false;
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => {
-    for (const line of chunk.split('\n')) {
-      if (!line.trim()) continue;
-      const own = ownLine(line);
-      if (own) log(own.message, own.fields);
-      else log(`mcp: ${line.slice(0, 300)}`, { source: 'server' });
+    const lines = (rest + chunk).split('\n');
+    rest = lines.pop();
+    for (const line of lines) {
+      if (dropping) dropping = false;
+      else said(line);
+    }
+    if (dropping) rest = '';
+    else if (rest.length > MAX_STDERR_LINE) {
+      said(rest);
+      rest = '';
+      dropping = true;
     }
   });
+  // What it said last may have no end of line.
+  child.stderr.on('end', () => said(rest));
 
   const write = message => {
     if (!closed) child.stdin.write(`${JSON.stringify(message)}\n`);

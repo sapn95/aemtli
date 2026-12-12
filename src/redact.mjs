@@ -6,6 +6,11 @@
 
 // Names whose value is a secret, in key=value, "key": "value" and --key value.
 const SECRET_NAMES = 'token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|signature';
+// A value in quotes, as a pattern's second group (the quote) and what is
+// between: up to the same quote again, spaces and commas included, past
+// whatever a backslash escapes. A quote that is never closed ends with its
+// line.
+const QUOTED = String.raw`(["'])(?:\\.|(?!\2)[^\\\n])+\2?`;
 
 /** The patterns, with `names` as the alternation of key names to blank. */
 function patterns(names) {
@@ -15,12 +20,15 @@ function patterns(names) {
     // Authorization and cookie headers, as text or as JSON.
     [/(["']?(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest)?\s*)[^\s"',;]+/gi, '$1[blanked]'],
     [/(["']?(?:set-)?cookie["']?\s*[:=]\s*["']?)[^"'\n]+/gi, '$1[blanked]'],
-    // Credentials in a URL.
-    [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, '$1[blanked]@'],
-    // key=value and "key": "value" for names that hold secrets.
-    [new RegExp(`((?:^|[\\s"',;{(&?])["']?[\\w.-]*(?:${names})["']?\\s*[:=]\\s*["']?)[^\\s"',;&)}]+`, 'gi'), '$1[blanked]'],
-    // --token x, --password=x.
-    [/(--[\w-]*(?:token|password|secret|key)[\w-]*[=\s]+)\S+/gi, '$1[blanked]'],
+    // Credentials in a URL: the whole user part, up to the last @ before the
+    // path. A password with an @ of its own does not end at the first one.
+    [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1[blanked]@'],
+    // key=value and "key": "value" for names that hold secrets. A value in
+    // quotes goes whole; one without ends at whitespace, or at what a list or
+    // a query string puts after a value.
+    [new RegExp(`((?:^|[\\s"',;{(&?])["']?[\\w.-]*(?:${names})["']?\\s*[:=]\\s*)(?:${QUOTED}|[^\\s"',;&)}]+)`, 'gi'), '$1$2[blanked]$2'],
+    // --token x, --password=x, --password "x y".
+    [new RegExp(`(--[\\w-]*(?:token|password|secret|key)[\\w-]*[=\\s]+)(?:${QUOTED}|\\S+)`, 'gi'), '$1$2[blanked]$2'],
     // Tokens that say what they are by their prefix.
     [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[\w-]{20,}|sk-[A-Za-z0-9]{20,}|xox[abprs]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|cfat_[\w-]{20,}|tk_[A-Za-z0-9]{20,})\b/g, '[a token, blanked]'],
     [/\b(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})\b/g, '[a JWT, blanked]'],
@@ -50,7 +58,18 @@ export function redact(text, max = 12_000) {
 export function blank(text, max = 2_000) {
   // Cut first as well: a megabyte that strayed into a log call is not worth
   // eight passes over all of it.
-  let out = String(text).slice(0, max * 4);
+  const whole = String(text);
+  let end = whole.length;
+  if (end > max * 4) {
+    end = max * 4;
+    // Not through a word, though: half a credential is nothing a pattern
+    // knows, and with enough blanked before it, it would be shown. A word
+    // that began within what is shown anyway is cut where it is.
+    let word = end;
+    while (word > 0 && /\S/.test(whole[word - 1])) word -= 1;
+    if (word >= max) end = word;
+  }
+  let out = whole.slice(0, end);
   for (const [pattern, replacement] of FOR_A_LOG_LINE) out = out.replace(pattern, replacement);
-  return out.length > max ? `${out.slice(0, max)}…` : out;
+  return end < whole.length || out.length > max ? `${out.slice(0, max)}…` : out;
 }
