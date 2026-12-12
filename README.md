@@ -682,9 +682,12 @@ job that acts outward calls `ctx.saveState()` after each step.
 their pod is moved. On SIGTERM they stop listening, finish the calls they are
 answering, and exit. A call that arrives after that is refused, and a
 refused connection is the one failure every client here tries again, so it
-reaches the next pod. A gateway closes its MCP servers after the tools that
-are running, not before: a tool that was cut may have run or not, and nobody
-can tell which.
+reaches the next pod. An answer given while stopping closes its connection,
+so that the caller's next call is a new connection and not one more call for
+a server on its way out. A gateway closes its MCP servers after the tools
+that are running, not before, and it lets a tool finish whose caller has gone
+meanwhile: a tool that was cut may have run or not, and nobody can tell
+which.
 
 They take `STOP_GRACE_SECONDS` for this (25, under the 30 seconds Kubernetes
 gives a pod unless told otherwise). What is not done by then is cut, and the

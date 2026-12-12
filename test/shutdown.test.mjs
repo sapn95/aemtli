@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request, Agent } from 'node:http';
+import { connect } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -72,6 +73,28 @@ function fakeProcess() {
   return proc;
 }
 
+/** An agent that keeps one connection and uses it again, as a job's client does. */
+function keepAlive(t) {
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  return agent;
+}
+
+/** One GET over `agent`; resolves with the headers and the body once the answer is whole. */
+function get(agent, url) {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { agent }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({ headers: res.headers, body }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 /** A logger that keeps its lines as [message, fields]. */
 function lines() {
   const kept = [];
@@ -110,16 +133,20 @@ test('told to stop, a server refuses new calls, finishes the one it is answering
 
 test('a call that does not finish within the grace period is cut, and the line says so', async t => {
   const server = createServer(() => { /* never answers */ });
+  const sockets = [];
+  server.on('connection', socket => sockets.push(socket));
   const url = await listen(t, server);
   const proc = fakeProcess();
   const { kept, log } = lines();
-  stopOnSignal({ servers: [server], graceMs: 40, log, proc });
+  let connectedWhenPutAway;
+  stopOnSignal({ servers: [server], graceMs: 40, log, close: () => { connectedWhenPutAway = sockets.every(socket => !socket.destroyed); }, proc });
 
   const answer = fetch(`${url}/hangs`);
   await once(server, 'request');
   proc.emit('SIGTERM');
   assert.equal(await proc.exited, 0);
   await assert.rejects(answer, /fetch failed/);
+  assert.equal(connectedWhenPutAway, true, 'what is behind the server goes first, so that it can still say why the call failed');
   const [message, fields] = kept.at(-1);
   assert.equal(message, 'stopped after 0 s with 1 unfinished');
   assert.deepEqual([fields.cut, fields.level], [1, 'warn']);
@@ -137,8 +164,10 @@ test('a stream that never ends by itself is not waited for, and is ended', async
 
   // What a page's EventSource sends. An MCP client accepts a stream as well
   // as JSON, which is not asking for one.
-  assert.equal(wantsStream({ headers: { accept: 'application/json, text/event-stream' } }), false);
-  assert.equal(wantsStream({ headers: {} }), false);
+  assert.equal(wantsStream({ method: 'GET', headers: { accept: 'text/event-stream' } }), true);
+  assert.equal(wantsStream({ method: 'GET', headers: { accept: 'application/json, text/event-stream' } }), false);
+  assert.equal(wantsStream({ method: 'GET', headers: {} }), false);
+  assert.equal(wantsStream({ method: 'POST', headers: { accept: 'text/event-stream' } }), false, 'a call that changes something is waited for, whatever it accepts');
   const res = await fetch(`${url}/events`, { headers: { accept: 'text/event-stream' } });
   const reader = res.body.getReader();
   await reader.read();
@@ -147,6 +176,179 @@ test('a stream that never ends by itself is not waited for, and is ended', async
   assert.deepEqual(kept.map(([message]) => message), ['SIGINT: no new calls', 'stopped']);
   // The page's stream ends, and the page connects to the next pod.
   await assert.rejects((async () => { while (!(await reader.read()).done); throw new Error('ended'); })(), /terminated|ended/);
+});
+
+test('an answer given while stopping is the last on its connection, so the next call is refused and not taken', async t => {
+  const release = Promise.withResolvers();
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    seen.push(req.url);
+    await release.promise;
+    res.end('the whole answer');
+  });
+  const url = await listen(t, server);
+  const proc = fakeProcess();
+  stopOnSignal({ servers: [server], graceMs: 60_000, proc });
+  const agent = keepAlive(t);
+
+  const first = get(agent, `${url}/first`);
+  await once(server, 'request');
+  proc.emit('SIGTERM');
+  release.resolve();
+  const answer = await first;
+  assert.deepEqual([answer.body, answer.headers.connection], ['the whole answer', 'close']);
+  // Over the connection it had, this would be one more call for a server
+  // that is on its way out.
+  await assert.rejects(get(agent, `${url}/second`), { code: 'ECONNREFUSED' });
+  assert.deepEqual(seen, ['/first']);
+  assert.equal(await proc.exited, 0);
+});
+
+test('the wait is over when no server is answering at the same moment, not when each was idle once', async t => {
+  // One server with a stream that is not waited for, one with a slow call.
+  let stream;
+  const lateRelease = Promise.withResolvers();
+  const withStream = createServer(async (req, res) => {
+    if (req.url === '/stream') {
+      stream = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return void res.write(': hello\n\n');
+    }
+    await lateRelease.promise;
+    res.end('the late answer');
+  });
+  const slowRelease = Promise.withResolvers();
+  const slow = createServer(async (req, res) => {
+    await slowRelease.promise;
+    res.end('the slow answer');
+  });
+  const streamUrl = await listen(t, withStream);
+  const slowUrl = await listen(t, slow);
+  const proc = fakeProcess();
+  const { kept, log } = lines();
+  stopOnSignal({ servers: [{ server: withStream, counts: req => req.url !== '/stream' }, slow], graceMs: 60_000, log, proc });
+  const agent = keepAlive(t);
+
+  const streamed = get(agent, `${streamUrl}/stream`);
+  await once(withStream, 'request');
+  const slowAnswer = get(keepAlive(t), `${slowUrl}/slow`);
+  await once(slow, 'request');
+  proc.emit('SIGTERM');
+  // The stream ends and its connection is still there. The next call over it
+  // is one the server takes although it is stopping.
+  const taken = once(withStream, 'request');
+  stream.end();
+  await streamed;
+  const late = get(agent, `${streamUrl}/late`);
+  await taken;
+  slowRelease.resolve();
+  assert.equal((await slowAnswer).body, 'the slow answer');
+  assert.deepEqual(proc.exits, [], 'one server is done, the other is answering again');
+  lateRelease.resolve();
+  const answer = await late;
+  assert.deepEqual([answer.body, answer.headers.connection], ['the late answer', 'close'], 'whole, and the last over that connection');
+  assert.equal(await proc.exited, 0);
+  assert.deepEqual([kept.at(-1)[0], kept.at(-1)[1].cut], ['stopped', 0]);
+});
+
+test('once nothing is being answered, no call is taken while what is behind the servers is put away', async t => {
+  const release = Promise.withResolvers();
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    seen.push(req.url);
+    // An answer that is on its way before the stop: its connection stays
+    // open for a next call, as the first lines of the answer said it would.
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.write('the first half, ');
+    await release.promise;
+    res.end('the second');
+  });
+  const url = await listen(t, server);
+  const proc = fakeProcess();
+  const closing = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  stopOnSignal({ servers: [server], graceMs: 60_000, closeMs: 60_000, close: () => { closing.resolve(); return closed.promise; }, proc });
+  const agent = keepAlive(t);
+
+  const first = get(agent, `${url}/first`);
+  await once(server, 'request');
+  proc.emit('SIGTERM');
+  release.resolve();
+  const answer = await first;
+  assert.deepEqual([answer.body, answer.headers.connection], ['the first half, the second', 'keep-alive']);
+  await closing.promise;
+  await assert.rejects(get(agent, `${url}/second`));
+  assert.deepEqual(seen, ['/first']);
+  closed.resolve();
+  assert.equal(await proc.exited, 0);
+});
+
+test('a server that counts a call until it is answered finishes one whose caller has gone', async t => {
+  const release = Promise.withResolvers();
+  const order = [];
+  // It answers once the call has arrived whole and its work is done.
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => {
+      await release.promise;
+      order.push('answered');
+      res.end('to nobody');
+    });
+  });
+  const url = await listen(t, server);
+  const proc = fakeProcess();
+  const { kept, log } = lines();
+  stopOnSignal({ servers: [{ server, untilAnswered: true }], graceMs: 60_000, log, close: () => { order.push('put away'); }, proc });
+  const flight = inFlight(server, undefined, { untilAnswered: true });
+  /** Sends `body` of a call that says it is ten bytes long, and hangs up once the server has it. */
+  const hangUpAfter = async body => {
+    const caller = request(`${url}/tool`, { method: 'POST', headers: { 'content-length': 10 } });
+    caller.on('error', () => {});
+    caller.write(body);
+    const [req, res] = await once(server, 'request');
+    if (body.length === 10 && !req.complete) await once(req, 'end');
+    const hungUp = once(res, 'close');
+    caller.destroy();
+    await hungUp;
+  };
+
+  // A caller that went before all of its call had arrived: nothing was
+  // started for it, and nothing is waited for.
+  await hangUpAfter('{"a":');
+  assert.equal(flight.busy(), 0);
+  // One that went while its call was being worked on.
+  await hangUpAfter('{"a":"bc"}');
+  assert.equal(flight.busy(), 1);
+  proc.emit('SIGTERM');
+  assert.deepEqual(kept[0], ['SIGTERM: no new calls, 1 to finish', { signal: 'SIGTERM', inFlight: 1 }]);
+  release.resolve();
+  assert.equal(await proc.exited, 0);
+  assert.deepEqual(order, ['answered', 'put away'], 'what is behind the server goes after the work, not under it');
+  assert.equal(kept.at(-1)[1].cut, 0);
+
+  // A handler that answers at once, in the same breath as it is called.
+  const quick = createServer((req, res) => res.end('at once'));
+  const quickFlight = inFlight(quick, undefined, { untilAnswered: true });
+  assert.equal((await get(keepAlive(t), await listen(t, quick))).body, 'at once');
+  assert.equal(quickFlight.busy(), 0);
+
+  // An answer that is ended is not over before its caller has all of it:
+  // here the caller does not read yet, and 32 MB do not fit in between.
+  const ended = Promise.withResolvers();
+  const big = createServer(async (req, res) => {
+    await null;
+    res.end(Buffer.alloc(32 * 1024 * 1024, 'a'));
+    ended.resolve();
+  });
+  const bigFlight = inFlight(big, undefined, { untilAnswered: true });
+  const reader = connect(new URL(await listen(t, big)).port, '127.0.0.1');
+  t.after(() => reader.destroy());
+  reader.pause();
+  reader.write('GET / HTTP/1.1\r\nhost: example\r\nconnection: close\r\n\r\n');
+  await ended.promise;
+  assert.equal(bigFlight.busy(), 1);
+  reader.resume();
+  await bigFlight.idle();
 });
 
 test('what cannot be put away does not keep the process, and a second signal ends it at once', async t => {
@@ -269,6 +471,43 @@ test('a gateway, told to stop, lets the tool that is running finish before its s
     ['read_thing: ok', 'example'],
     ['stopped', 'example'],
   ]);
+});
+
+test('a gateway, told to stop, finishes the tool of a caller that has gone', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aemtli-stop-'));
+  writeFileSync(join(dir, 'policy.yaml'), 'allow: [read_*]\n');
+  writeFileSync(join(dir, 'token'), 'an-admin-token-of-enough-length');
+  const gateway = command(t, ['mcp-gateway'], {
+    MCP_COMMAND: JSON.stringify([process.execPath, FAKE_MCP]),
+    POLICY_FILE: join(dir, 'policy.yaml'),
+    ADMIN_TOKEN_FILE: join(dir, 'token'),
+    STATE_DIR: dir,
+    PORT: '0',
+    ADMIN_PORT: '0',
+    GATEWAY_NAME: 'example',
+  });
+  const port = (await gateway.said(/^gateway for /)).message.match(/ on :(\d+),/)[1];
+  const post = (body, headers, signal) => fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', ...body }),
+    signal,
+  });
+  const opened = await post({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'aemtli-job', version: '1' } } });
+  await opened.json();
+
+  // The job's pod is ended in the middle of a call, and the gateway's is
+  // told to stop right after.
+  const caller = new AbortController();
+  const call = post({ id: 2, method: 'tools/call', params: { name: 'read_thing', arguments: { slowMs: 400 } } }, { 'mcp-session-id': opened.headers.get('mcp-session-id') }, caller.signal);
+  await gateway.said(/^call read_thing$/);
+  caller.abort();
+  await assert.rejects(call, { name: 'AbortError' });
+  gateway.stop();
+  const { code, lines: said } = await gateway.ended;
+  assert.equal(code, 0);
+  assert.deepEqual(said.slice(-3).map(line => line.message), ['SIGTERM: no new calls, 1 to finish', 'read_thing: ok', 'stopped']);
+  assert.equal(said.at(-1).cut, 0);
 });
 
 test('the web UI, told to stop, closes both its ports and goes; a grace period that is no number stops the start', async t => {
