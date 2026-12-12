@@ -27,6 +27,14 @@ function command(t, args, env) {
   const lines = [];
   const waiting = [];
   let rest = '';
+  // How the command ended, once it has. A line it had not said by then will
+  // not come, so whoever waits for one is told instead of waiting for good.
+  let over = null;
+  const never = pattern => new Error(`${over} before it said ${pattern}; it said: ${lines.map(line => line.message).join(' | ')}`);
+  child.on('close', (code, signal) => {
+    over = `the command ended (${code ?? signal})`;
+    for (const w of waiting.splice(0)) w.reject(never(w.pattern));
+  });
   child.stdout.on('data', chunk => {
     const parts = (rest + chunk).split('\n');
     rest = parts.pop();
@@ -42,7 +50,9 @@ function command(t, args, env) {
   return {
     said(pattern) {
       const had = lines.find(line => pattern.test(line.message));
-      return had ? Promise.resolve(had) : new Promise(resolve => { waiting.push({ pattern, resolve }); });
+      if (had) return Promise.resolve(had);
+      if (over) return Promise.reject(never(pattern));
+      return new Promise((resolve, reject) => { waiting.push({ pattern, resolve, reject }); });
     },
     stop: () => child.kill('SIGTERM'),
     ended: new Promise(resolve => { child.on('close', (code, signal) => resolve({ code, signal, lines })); }),
@@ -510,7 +520,7 @@ test('a gateway, told to stop, finishes the tool of a caller that has gone', asy
   assert.equal(said.at(-1).cut, 0);
 });
 
-test('the web UI, told to stop, closes both its ports and goes; a grace period that is no number stops the start', async t => {
+test('the web UI, told to stop, closes both its ports and goes; a grace period that is no number stops the start', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'aemtli-stop-'));
   mkdirSync(join(dir, 'recipes'));
   const notifyToken = 'a-notify-token-of-enough-length';
@@ -562,7 +572,12 @@ test('the web UI, told to stop, closes both its ports and goes; a grace period t
   const after = await pushing.ended;
   assert.deepEqual([after.code, after.lines.at(-1).message, after.lines.at(-1).cut], [0, 'stopped', 0]);
 
-  const refused = await command(t, ['web'], { ...env, STOP_GRACE_SECONDS: 'soon' }).ended;
+  // It ends by itself and never says that it stopped. Waiting for that line
+  // fails with how the command ended, during its run and after it.
+  const bad = command(t, ['web'], { ...env, STOP_GRACE_SECONDS: 'soon' });
+  await assert.rejects(bad.said(/^stopped$/), /the command ended \(2\) before it said .*; it said: .*STOP_GRACE_SECONDS must be/);
+  const refused = await bad.ended;
+  await assert.rejects(bad.said(/^SIGTERM/), /the command ended \(2\) before it said/);
   assert.equal(refused.code, 2);
   assert.equal(refused.lines.at(-1).message, 'STOP_GRACE_SECONDS must be a number of seconds');
 });

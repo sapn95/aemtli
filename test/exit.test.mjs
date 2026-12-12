@@ -64,6 +64,19 @@ test('an exit code says whether a second pod would help', () => {
   assert.equal(exitCodeForError(undefined), 2);
 });
 
+test('the README says of each exit code what the example policy does with it', () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const readme = read('../README.md');
+  const rows = [...readme.matchAll(/^\| (\d+) \| .* \| (yes|no) \|$/gm)].map(([, code, again]) => [Number(code), again]);
+  assert.deepEqual(rows.map(([code]) => code), [0, 1, 2, 70, 75, 143]);
+  // The codes after which no second pod is worth it are the ones the policy
+  // fails the Job on. 0 is no failure.
+  const final = rows.filter(([code, again]) => code !== 0 && again === 'no').map(([code]) => code);
+  const failed = text => JSON.parse(/operator: In\n\s+values: (\[[\d, ]+\])/.exec(text)[1]);
+  assert.deepEqual(failed(readme), final);
+  for (const file of ['cronjob-hello.yaml', 'cronjob-release-watch.yaml']) assert.deepEqual(failed(read(`../deploy/kubernetes/example/${file}`)), final, file);
+});
+
 test('a job that is told to stop is recorded as cancelled, and what it saved stands', async () => {
   const { recipesDir, dataDir } = dirs({ 'slow.mjs': `export default async function (ctx) {
   ctx.state.done = ['first letter'];

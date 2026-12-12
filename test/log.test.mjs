@@ -4,6 +4,7 @@ import { createServer, request } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
+import { setImmediate } from 'node:timers';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLogger, sizes, logFormat, gatewayName, errorOutline } from '../src/log.mjs';
@@ -235,17 +236,35 @@ async function gatewayFor(command, log, env = {}) {
     sid ??= res.headers.get('mcp-session-id');
     return res.json();
   };
-  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'aemtli-job', version: '1' } });
+  const close = async () => {
+    await gateway.close();
+    for (const s of servers) s.close();
+  };
+  // A gateway that cannot be reached is closed again: left listening, it
+  // would keep the tests from ever ending, with nothing to say why.
+  try {
+    await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'aemtli-job', version: '1' } });
+  } catch (err) {
+    await close();
+    throw err;
+  }
   return {
     rpc,
     call: (name, args) => rpc('tools/call', { name, arguments: args }),
     admin: (path, method = 'GET') => fetch(`${admin}${path}`, { method, headers: { authorization: `Bearer ${ADMIN}` } }).then(r => r.json()),
-    async close() {
-      await gateway.close();
-      for (const s of servers) s.close();
-    },
+    close,
   };
 }
+
+test('a gateway the tests cannot reach is closed again, not left listening', async () => {
+  const listening = () => process.getActiveResourcesInfo().filter(type => type === 'TCPServerWrap').length;
+  const before = listening();
+  // It listens on the other loopback address, so the first call is refused.
+  await assert.rejects(gatewayFor([process.execPath, FAKE_MCP], () => {}, { HOST: '::1' }));
+  // A server that was closed is gone once the loop has come round.
+  for (let turn = 0; turn < 2; turn += 1) await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(listening(), before);
+});
 
 test('through the gateway: a call is logged by its tool, how it went and how long it took, never by what it carried', async () => {
   const { log, events, text } = capture('mcp-gateway', { gateway: 'post' });
