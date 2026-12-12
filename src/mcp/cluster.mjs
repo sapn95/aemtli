@@ -16,7 +16,7 @@
 //   resync    an ExternalSecret that is not ready (ESO's force-sync)
 //
 // What only shows over time is judged over time: an app that stays degraded,
-// a Deployment that stays without a pod, and pods that are replaced again and
+// a Deployment that stays unavailable, and pods that are replaced again and
 // again, which no single look at the cluster can see (findChurn).
 //
 // Where the deployment names a log store (CLUSTER_LOGS_URL), its lines can
@@ -69,13 +69,21 @@ const CHURN_WINDOW_MS = 60 * 60_000;
 // one each: a descheduler and a scheduler that disagree move everything.
 const CHURN_CLUSTER = 3;
 const CHURN_KINDS = new Set(['Deployment', 'StatefulSet', 'DaemonSet']);
+// A pod's replacement is made in the second the pod is taken, and the
+// Deployment says a moment earlier or later that it is unavailable. Within
+// this much of each other the two are one event.
+const TAKEN_SLACK_MS = 60_000;
 // What a caller may hand back as the memory of its last look: this many
-// workloads and pods, and nothing that does not look like what was handed out.
+// workloads and pods, and nothing that does not look like what was handed
+// out. The pods are forty of a pod template, or what it takes to see a
+// larger workload churn (see `most`).
 const SEEN_GROUPS = 400;
 const SEEN_PODS = 40;
 // And this many pods in all, which keeps the memory well below what a
 // gateway takes in one call (1 MB) however long the names are.
 const SEEN_TOTAL = 2000;
+// The sizes a workload had before it was scaled down, at most.
+const SEEN_SIZES = 4;
 // Why a pod was taken, as its DisruptionTarget condition names it.
 const REASON = /^[A-Za-z]{1,60}$/;
 const SEEN_KEY = /^([a-z0-9.-]{1,63})\/(Deployment|StatefulSet|DaemonSet)\/([a-z0-9.-]{1,253})@([A-Za-z0-9.-]{0,253})$/;
@@ -194,22 +202,56 @@ function ownerOf(pod, replicaSets) {
   return { kind: ref.kind, name: ref.name };
 }
 
+/**
+ * The sizes a workload had before and no longer has: pairs of a size and the
+ * time it was last seen, larger than `size` and from within the window, the
+ * largest first. One that was seen before a larger one adds nothing, because
+ * the larger one outlasts it.
+ */
+function larger(sizes, size, now) {
+  const valid = sizes
+    .filter(s => Array.isArray(s) && Number.isInteger(s[0]) && s[0] > size && s[0] <= 1000 && Number.isFinite(s[1]) && s[1] <= now && now - s[1] < CHURN_WINDOW_MS)
+    .sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+  const kept = [];
+  for (const [had, at] of valid) {
+    if (kept.length < SEEN_SIZES && (!kept.length || at > kept.at(-1)[1])) kept.push([had, at]);
+  }
+  return kept;
+}
+
+/**
+ * How many pods of one pod template are remembered: forty, or as many as it
+ * takes to see a workload of that size churn, which is its rollout and more
+ * than twice its pods.
+ */
+const most = (size, was, rollout) => Math.max(SEEN_PODS, 2 * (was[0]?.[0] ?? size) + rollout + 1);
+
 /** The memory of an earlier look, as far as it is what findChurn hands out. */
 function remembered(seen, now) {
   const groups = new Map();
   if (!seen || typeof seen !== 'object' || Array.isArray(seen)) return groups;
+  let room = SEEN_TOTAL;
   for (const [key, group] of Object.entries(seen).slice(0, SEEN_GROUPS)) {
     const match = SEEN_KEY.exec(key);
     if (!match || !group || typeof group !== 'object') continue;
+    const size = Number.isInteger(group.size) && group.size > 0 && group.size <= 1000 ? group.size : 1;
+    const was = larger(Array.isArray(group.was) ? group.was.slice(0, SEEN_SIZES) : [], size, now);
+    const rollout = Number.isInteger(group.rollout) && group.rollout > 0 && group.rollout <= 1000 ? group.rollout : 0;
     const pods = new Map();
-    for (const [id, at] of Object.entries(group.pods && typeof group.pods === 'object' ? group.pods : {}).slice(0, SEEN_PODS)) {
-      if (typeof id === 'string' && id.length <= 400 && Number.isFinite(at) && at <= now && now - at < CHURN_WINDOW_MS) pods.set(id, at);
+    // A pod that is an hour old is no longer counted. The oldest go first,
+    // and the pods of a rollout are the oldest, so its count goes with them.
+    let gone = 0;
+    for (const [id, at] of Object.entries(group.pods && typeof group.pods === 'object' ? group.pods : {}).slice(0, Math.min(room, most(size, was, rollout)))) {
+      if (typeof id !== 'string' || id.length > 400 || !Number.isFinite(at) || at > now) continue;
+      if (now - at < CHURN_WINDOW_MS) pods.set(id, at);
+      else gone += 1;
     }
     if (!pods.size) continue;
+    room -= pods.size;
     groups.set(key, {
       namespace: match[1], kind: match[2], name: match[3],
       born: Number.isFinite(group.born) ? group.born : null,
-      size: Number.isInteger(group.size) && group.size > 0 && group.size <= 1000 ? group.size : 1,
+      size, was, rollout: Math.max(0, rollout - gone),
       pods,
       why: new Set((Array.isArray(group.why) ? group.why : []).filter(r => typeof r === 'string' && REASON.test(r)).slice(0, 4)),
     });
@@ -230,11 +272,15 @@ function remembered(seen, now) {
  * answer remembered (`seen`) and gets the new memory with this one; without
  * it only what one look shows is counted. A pod counts by its name and the
  * time it was made, so a StatefulSet's pod, which keeps its name, counts each
- * time. Pods of a pod template that is itself younger than the window are a
- * rollout, as many of them as the workload has pods.
+ * time. The pods a pod template brings while it is younger than the window
+ * are its rollout, as many of them as the workload has pods, and they stay
+ * that for as long as they are remembered. A workload is measured against
+ * the largest size it had in the window, so the pods a scale-up added are
+ * not taken for replacements once it is scaled down again.
  *
  * Pure: `now` is a time in milliseconds. `moved` says for each workload how
- * many of its pods were replaced, for underChurn.
+ * many of its pods were replaced, also below what makes it churn, and `last`
+ * when the newest of them was made, which is what underChurn goes by.
  */
 export function findChurn({ pods = [], replicaSets = [] }, seen, now) {
   const groups = remembered(seen, now);
@@ -252,35 +298,60 @@ export function findChurn({ pods = [], replicaSets = [] }, seen, now) {
     const made = Date.parse(pod.metadata.creationTimestamp);
     if (!SEEN_KEY.test(key) || !Number.isFinite(made)) continue;
     if (!pod.metadata.deletionTimestamp && !['Succeeded', 'Failed'].includes(pod.status?.phase)) live.set(id, (live.get(id) ?? 0) + 1);
-    const group = groups.get(key) ?? { namespace: pod.metadata.namespace, kind: owner.kind, name: owner.name, born: null, size: 1, pods: new Map(), why: new Set() };
+    const group = groups.get(key) ?? { namespace: pod.metadata.namespace, kind: owner.kind, name: owner.name, born: null, size: 1, was: [], rollout: 0, pods: new Map(), why: new Set() };
     groups.set(key, group);
     // When the template is from: its ReplicaSet says so. The other kinds do
     // not, and the oldest pod ever seen of it has to do, which takes their
     // first replacement for a rollout.
     const from = set ? Date.parse(set.metadata.creationTimestamp) : made;
     if (Number.isFinite(from) && (group.born === null || from < group.born)) group.born = from;
-    if (made <= now && now - made < CHURN_WINDOW_MS && group.pods.size < SEEN_PODS) group.pods.set(`${pod.metadata.name}@${made}`, made);
+    if (made <= now && now - made < CHURN_WINDOW_MS) group.pods.set(`${pod.metadata.name}@${made}`, made);
     // A pod the cluster itself took says so, and why.
     const taken = condition(pod, 'DisruptionTarget');
     if (taken?.status === 'True' && REASON.test(taken.reason ?? '') && group.why.size < 4) group.why.add(taken.reason);
   }
 
+  // The size of a workload is the number of pods it has now, or had at the
+  // last look when it has none for a moment. One that was scaled down is
+  // measured against the larger size for an hour, which is as long as the
+  // pods of that time are counted: those a scale-up added replaced nothing.
+  const sizes = new Map();
+  for (const group of groups.values()) {
+    if (!group.pods.size) continue;
+    const id = `${group.namespace}/${group.kind}/${group.name}`;
+    const had = sizes.get(id) ?? { size: 0, was: [] };
+    sizes.set(id, { size: Math.max(had.size, group.size), was: [...had.was, ...group.was] });
+  }
+  for (const [id, had] of sizes) {
+    const size = live.get(id) ?? had.size;
+    sizes.set(id, { size, was: larger([[had.size, now], ...had.was], size, now) });
+  }
+
   const workloads = new Map();
   const memory = {};
+  let known = 0;
   let room = SEEN_TOTAL;
   for (const [key, group] of groups) {
     if (!group.pods.size) continue;
     const id = `${group.namespace}/${group.kind}/${group.name}`;
-    // As many pods as it has now, or had when it was last seen with any.
-    const size = live.get(id) ?? group.size;
-    // Counted in this look whatever happens; remembered while there is room.
-    if (group.pods.size <= room) {
-      room -= group.pods.size;
-      memory[key] = { born: group.born, size, pods: Object.fromEntries(group.pods), ...(group.why.size ? { why: [...group.why] } : {}) };
+    const { size, was } = sizes.get(id);
+    // The pods a new pod template brings are its rollout: as many as the
+    // workload has pods, and the oldest of them. They stay the rollout when
+    // the template is no longer new, until they are an hour old themselves.
+    if (group.born === null || now - group.born < CHURN_WINDOW_MS) group.rollout = Math.max(group.rollout, Math.min(size, group.pods.size));
+    const rollout = Math.min(group.rollout, group.pods.size);
+    const oldestFirst = [...group.pods].sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1));
+    // Counted in this look whatever happens; remembered while there is room
+    // and the memory has not as many workloads as it takes back.
+    const keep = oldestFirst.slice(0, most(size, was, rollout));
+    if (known < SEEN_GROUPS && keep.length <= room) {
+      known += 1;
+      room -= keep.length;
+      memory[key] = { born: group.born, size, ...(was.length ? { was } : {}), ...(rollout ? { rollout } : {}), pods: Object.fromEntries(keep), ...(group.why.size ? { why: [...group.why] } : {}) };
     }
-    const rollout = group.born === null || now - group.born < CHURN_WINDOW_MS ? size : 0;
-    const sum = workloads.get(id) ?? { namespace: group.namespace, kind: group.kind, name: group.name, size, replaced: 0, why: new Set() };
-    sum.replaced += Math.max(0, group.pods.size - rollout);
+    const sum = workloads.get(id) ?? { namespace: group.namespace, kind: group.kind, name: group.name, size: was[0]?.[0] ?? size, replaced: 0, last: 0, why: new Set() };
+    sum.replaced += group.pods.size - rollout;
+    if (group.pods.size > rollout) sum.last = Math.max(sum.last, oldestFirst.at(-1)[1]);
     for (const reason of group.why) sum.why.add(reason);
     workloads.set(id, sum);
   }
@@ -293,7 +364,8 @@ export function findChurn({ pods = [], replicaSets = [] }, seen, now) {
       replaced: w.replaced, ...(w.why.size ? { reasons: [...w.why] } : {}),
     }));
   const moved = new Map([...workloads].map(([id, w]) => [id, w.replaced]));
-  if (churning.length < CHURN_CLUSTER) return { problems: churning, seen: memory, moved };
+  const last = new Map([...workloads].filter(([, w]) => w.replaced > 0).map(([id, w]) => [id, w.last]));
+  if (churning.length < CHURN_CLUSTER) return { problems: churning, seen: memory, moved, last };
   // Many at once is one thing to say, and each of them a detail of it.
   const all = churning.reduce((n, p) => n + p.replaced, 0);
   return {
@@ -303,16 +375,19 @@ export function findChurn({ pods = [], replicaSets = [] }, seen, now) {
     ],
     seen: memory,
     moved,
+    last,
   };
 }
 
 /**
- * Marks what churn explains: a Deployment that is without a pod while its
- * pods keep being replaced, or, while the whole cluster churns, after one of
- * its pods was. `under` names the churn problem, so the watch can say one
- * thing once instead of the same thing every ten minutes. A pod that crashes,
- * cannot pull its image or finds no node is not explained by being moved, and
- * is left as it is.
+ * Marks what churn explains: a Deployment that became unavailable when one
+ * of its pods was replaced, or had one replaced since, while its own pods
+ * keep being replaced or the whole cluster's do. `under` names the churn
+ * problem, so the watch can say one thing once instead of the same thing
+ * every ten minutes. A Deployment whose last replacement was before it
+ * became unavailable is down for a reason of its own, such as a quota that
+ * lets no pod be made. So is a pod that crashes, cannot pull its image or
+ * finds no node. Those are left as they are.
  */
 export function underChurn(problems, churn) {
   const open = new Set(churn.problems.map(p => p.key));
@@ -320,7 +395,8 @@ export function underChurn(problems, churn) {
   return problems.map(p => {
     if (!p.key.startsWith('deployment/')) return p;
     const id = `${p.namespace}/Deployment/${p.name}`;
-    const under = open.has(`churn/${id}`) ? `churn/${id}` : open.has('churn/cluster') && churn.moved.get(id) > 0 ? 'churn/cluster' : null;
+    if (!(churn.last.get(id) >= Date.parse(p.since ?? '') - TAKEN_SLACK_MS)) return p;
+    const under = open.has(`churn/${id}`) ? `churn/${id}` : open.has('churn/cluster') ? 'churn/cluster' : null;
     return under ? { ...p, under } : p;
   });
 }
@@ -384,11 +460,21 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
     if (want === 0) continue;
     const available = condition(dep, 'Available');
     const key = `deployment/${dep.metadata.namespace}/${dep.metadata.name}`;
-    // Without a pod for the moment one is replaced is not an outage.
-    const unavailableFor = now - Date.parse(available?.lastTransitionTime ?? '');
-    const passing = Number.isFinite(unavailableFor) && unavailableFor <= UNAVAILABLE_MS;
+    // Kubernetes calls a Deployment unavailable (Available=False) when it
+    // has fewer pods available than its rollout strategy may leave it with.
+    // For one pod and the default strategy that is no pod at all. One that
+    // may lose every pod in a rollout (maxUnavailable as large as its
+    // replicas) is never called so, and is not judged here. Unavailable for
+    // the moment a pod is replaced is not an outage. Since when is handed
+    // out, for whoever says how long and for underChurn.
+    const since = Date.parse(available?.lastTransitionTime ?? '');
+    const passing = Number.isFinite(since) && now - since <= UNAVAILABLE_MS;
     if (available?.status === 'False' && !passing && ![...byOwner.keys()].some(k => k === `pod/${dep.metadata.namespace}/Deployment/${dep.metadata.name}`)) {
-      add({ key, kind: 'Deployment', namespace: dep.metadata.namespace, name: dep.metadata.name, summary: `Deployment ${dep.metadata.namespace}/${dep.metadata.name}: ${dep.status?.readyReplicas ?? 0} of ${want} ready` });
+      add({
+        key, kind: 'Deployment', namespace: dep.metadata.namespace, name: dep.metadata.name,
+        summary: `Deployment ${dep.metadata.namespace}/${dep.metadata.name}: ${dep.status?.readyReplicas ?? 0} of ${want} ready`,
+        ...(Number.isFinite(since) ? { since: new Date(since).toISOString() } : {}),
+      });
     }
   }
 
@@ -406,15 +492,21 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
     // more than once: the last success, and the slots that went by since.
     // A CronJob that never succeeded is judged from its birth.
     const since = Date.parse(cron.status?.lastSuccessfulTime ?? cron.metadata.creationTimestamp);
-    let missed = [];
+    // A slot counts once it is an hour old: a run that is due may still be
+    // starting. One whose Job is known to have failed counts at once, and
+    // with it every slot before it.
+    const failedAt = last && jobOutcome(last) === 'failed' ? Date.parse(last.metadata.creationTimestamp) : NaN;
+    const upTo = Math.max(now - 60 * 60_000, Number.isFinite(failedAt) ? failedAt + 1 : -Infinity);
+    let missed = null;
     try {
-      missed = runsBetween(cron.spec.schedule, new Date(since), new Date(now - 60 * 60_000), cron.spec.timeZone || 'UTC', 100);
+      missed = runsBetween(cron.spec.schedule, new Date(since), new Date(upTo), cron.spec.timeZone || 'UTC', 100);
     } catch {
-      // A schedule the parser does not know: not judged.
+      // A schedule the parser does not know: not judged, and no count is
+      // given, which is not the same as none missing.
     }
     const without = {
       ...(cron.status?.lastSuccessfulTime ? { lastSuccess: cron.status.lastSuccessfulTime } : {}),
-      missedRuns: missed.length,
+      ...(missed ? { missedRuns: missed.length } : {}),
     };
     if (last && jobOutcome(last) === 'failed') {
       const failedInARow = finished.findIndex(j => jobOutcome(j) !== 'failed');
@@ -435,7 +527,7 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
     }
     // Missed: two or more slots went by since the last success, and nothing
     // is running now.
-    if (missed.length >= 2 && !mine.some(j => jobOutcome(j) === 'running')) {
+    if (missed?.length >= 2 && !mine.some(j => jobOutcome(j) === 'running')) {
       add({ key, kind: 'CronJob', namespace: ns, name: cron.metadata.name, summary: `CronJob ${ns}/${cron.metadata.name}: no successful run since ${new Date(since).toISOString().slice(0, 16)}Z`, ...without, remedy });
     }
   }
@@ -559,19 +651,26 @@ function searchAddress(base) {
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}/select/logsql/query`;
 }
 
+// A time as the log store writes it: RFC 3339 in UTC, down to nanoseconds.
+// That is also the only form `stamp` puts in order.
+const LOG_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+
 /**
  * One row of a search as it is handed out: a log line with its time, pod and
  * container, or, for a query that counts or groups, the row itself. Blanked
  * whole before it is cut, so a cut cannot leave half a token that no pattern
- * knows any more.
+ * knows any more. That goes for the pod and the container too: they are
+ * fields of the store, and a query can put a log line into them. The time is
+ * handed out only if it is one, as the store wrote it.
  */
 function lineOf(entry) {
-  const text = value => redact(String(value), Infinity).slice(0, SEARCH_LINE);
-  if (entry._msg === undefined) return { time: String(entry._time ?? ''), row: text(JSON.stringify(entry)) };
+  const text = (value, max = SEARCH_LINE) => redact(String(value), Infinity).slice(0, max);
+  const time = typeof entry._time === 'string' && LOG_TIME.test(entry._time) ? entry._time : '';
+  if (entry._msg === undefined) return { time, row: text(JSON.stringify(entry)) };
   return {
-    time: String(entry._time ?? ''),
-    ...(entry.pod ? { pod: String(entry.pod).slice(0, 253) } : {}),
-    ...(entry.container ? { container: String(entry.container).slice(0, 253) } : {}),
+    time,
+    ...(entry.pod ? { pod: text(entry.pod, 253) } : {}),
+    ...(entry.container ? { container: text(entry.container, 253) } : {}),
     line: text(entry._msg),
   };
 }
@@ -585,15 +684,18 @@ function stamp(time) {
   return `${whole}.${fraction.padEnd(9, '0')}`;
 }
 
-/** A response's text, read up to `max` bytes and no further. */
+/**
+ * A response's text, read up to `max` bytes and no further: the reading
+ * stops with the piece that fills it, and does not wait for one more from a
+ * store that sends exactly that much and then keeps the line open.
+ */
 async function bodyUpTo(res, max) {
   const chunks = [];
   let size = 0;
   for await (const chunk of res.body ?? []) {
-    const room = max - size;
-    if (room <= 0) break;
-    chunks.push(Buffer.from(chunk).subarray(0, room));
-    size += Math.min(chunk.length, room);
+    chunks.push(Buffer.from(chunk).subarray(0, max - size));
+    size += chunks.at(-1).length;
+    if (size >= max) break;
   }
   return Buffer.concat(chunks).toString('utf8');
 }
@@ -743,8 +845,9 @@ export function createCluster({
         }
         // Log lines: the newest are kept when there are too many or too much,
         // and handed out oldest first, as a log reads. Rows of a query that
-        // counts or groups have no time and keep the order the query gave.
-        const lines = found.every(f => f.time);
+        // counts or groups keep the order the query gave, also when they
+        // have a time, as counts by the hour do.
+        const lines = found.every(f => 'line' in f && f.time);
         if (lines) found.sort((a, b) => (stamp(a.time) < stamp(b.time) ? 1 : stamp(a.time) > stamp(b.time) ? -1 : 0));
         const kept = [];
         let bytes = 0;

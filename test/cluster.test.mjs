@@ -522,10 +522,11 @@ test('a Deployment without a pod is a problem after five minutes, not while one 
     ...meta(name, 'apps'), spec: { replicas: 1 },
     status: { readyReplicas: 0, conditions: [{ type: 'Available', status: 'False', ...(minutes === undefined ? {} : { lastTransitionTime: ago(minutes) }) }] },
   });
-  assert.deepEqual(
-    findProblems({ deployments: [dep('moving', 2), dep('edge', 5), dep('down', 6), dep('undated')] }, NOW).map(p => p.key),
-    ['deployment/apps/down', 'deployment/apps/undated'],
-  );
+  const problems = findProblems({ deployments: [dep('moving', 2), dep('edge', 5), dep('down', 6), dep('undated')] }, NOW);
+  assert.deepEqual(problems.map(p => p.key), ['deployment/apps/down', 'deployment/apps/undated']);
+  // Since when, for whoever says how long, and for what churn explains.
+  assert.deepEqual(problems.map(p => p.since), [ago(6), undefined]);
+  assert.equal('since' in problems[1], false);
 });
 
 test('a CronJob problem says why Kubernetes gave up, when the last good run was and how many are missing since', () => {
@@ -571,6 +572,35 @@ test('a CronJob problem says why Kubernetes gave up, when the last good run was 
   assert.deepEqual([by.late.lastSuccess, by.late.missedRuns, 'job' in by.late], ['2026-10-18T07:00:40Z', 3, false]);
   // Counted up to a hundred, which says "long" well enough.
   assert.equal(by.often.missedRuns, 100);
+});
+
+test('a run that is known to have failed is missing at once, and a schedule that cannot be read gives no count', () => {
+  const cron = (name, schedule, minutes) => ({ ...meta(name, 'chores'), spec: { schedule }, status: { lastSuccessfulTime: ago(minutes) } });
+  const by = Object.fromEntries(findProblems({
+    cronJobs: [
+      // Every quarter of an hour, and NOW is 12:00: good at 11:31, and the run of 11:45 failed.
+      cron('quarter', '*/15 * * * *', 29),
+      // Good at 11:16, and the runs of 11:30 and 11:45 failed.
+      cron('twice', '*/15 * * * *', 44),
+      // Daily at three and good at seven. A run by hand failed just now: no slot went by.
+      cron('by-hand', '0 3 * * *', 300),
+      // A day of the week by its name is more than the parser reads.
+      cron('named', '0 2 * * mon', 300),
+    ],
+    jobs: [
+      job('quarter-1', 'quarter', 'failed', 15, 'chores'),
+      job('twice-2', 'twice', 'failed', 15, 'chores'),
+      job('twice-1', 'twice', 'failed', 30, 'chores'),
+      job('by-hand-1', 'by-hand', 'failed', 5, 'chores'),
+      job('named-1', 'named', 'failed', 5, 'chores'),
+    ],
+  }, NOW).map(p => [p.name, p]));
+  // The slot of 12:00 is due and not missing yet; the one whose Job failed is, within the hour too.
+  assert.deepEqual([by.quarter.failedRuns, by.quarter.missedRuns], [1, 1]);
+  assert.deepEqual([by.twice.failedRuns, by.twice.missedRuns], [2, 2]);
+  assert.deepEqual([by['by-hand'].failedRuns, by['by-hand'].missedRuns], [1, 0]);
+  // No count is not the same as none missing.
+  assert.deepEqual([by.named.failedRuns, 'missedRuns' in by.named, by.named.lastSuccess], [1, false, ago(300)]);
 });
 
 const set = (name, deployment, minutesAgo, at = NOW) => ({
@@ -647,6 +677,42 @@ test('a rollout is not churn: pods of a new pod template count from the workload
   assert.deepEqual(findChurn({ pods: pods.slice(1), replicaSets: one }, undefined, NOW).problems, [], 'two are not yet churn');
 });
 
+test('the pods of a rollout stay its rollout when their pod template is no longer new', () => {
+  // Three deploys of one pod, the templates 55 minutes old and the pods a little younger.
+  const replicaSets = ['a', 'b', 'c'].map(x => set(`one-${x}`, 'one', 55));
+  const c = ['ReplicaSet', 'one-c'];
+  const pods = [
+    made('one-a-1', ['ReplicaSet', 'one-a'], -49, { deleting: true }),
+    made('one-b-1', ['ReplicaSet', 'one-b'], -47, { deleting: true }),
+    made('one-c-1', c, -45),
+  ];
+  let look = findChurn({ pods, replicaSets }, undefined, NOW);
+  assert.deepEqual([look.problems, look.moved.get('apps/Deployment/one')], [[], 0]);
+  // Which of the pods are the rollout is remembered with them: the oldest, this many.
+  assert.deepEqual(look.seen['apps/Deployment/one@one-c'], { born: NOW - 55 * 60_000, size: 1, rollout: 1, pods: { [`one-c-1@${after(-45)}`]: after(-45) } });
+
+  // Ten minutes later the templates are over an hour old, the pods are not,
+  // and nothing else has happened: the same three rollouts.
+  look = findChurn({ pods: [pods[2]], replicaSets }, kept(look.seen), after(10));
+  assert.deepEqual([look.problems, look.moved.get('apps/Deployment/one'), look.last.has('apps/Deployment/one')], [[], 0, false]);
+  assert.equal(look.seen['apps/Deployment/one@one-a'].rollout, 1);
+
+  // A pod that replaces the last one after that is no rollout, and three of them are churn.
+  look = findChurn({ pods: [made('one-c-2', c, 11)], replicaSets }, kept(look.seen), after(12));
+  assert.deepEqual([look.problems, look.moved.get('apps/Deployment/one'), look.last.get('apps/Deployment/one')], [[], 1, after(11)]);
+  look = findChurn({ pods: [made('one-c-3', c, 12, { deleting: true }), made('one-c-4', c, 13)], replicaSets }, kept(look.seen), after(14));
+  assert.deepEqual(look.problems.map(p => [p.key, p.replaced]), [['churn/apps/Deployment/one', 3]]);
+  // The rollout's pod goes when it is an hour old, and its mark with it: the three still count.
+  assert.deepEqual([look.seen['apps/Deployment/one@one-c'].rollout, Object.keys(look.seen['apps/Deployment/one@one-c'].pods).length], [1, 4]);
+  look = findChurn({ pods: [made('one-c-4', c, 13)], replicaSets }, kept(look.seen), after(16));
+  assert.deepEqual(['rollout' in look.seen['apps/Deployment/one@one-c'], look.moved.get('apps/Deployment/one')], [false, 3]);
+
+  // A memory that marks no rollout, as an earlier version wrote it, is read
+  // as before: a template that is still new has its rollout.
+  const old = findChurn({ pods: [], replicaSets }, { 'apps/Deployment/one@one-c': { born: NOW - 55 * 60_000, size: 1, pods: { 'x@1': after(-45), 'y@2': after(-5) } } }, NOW);
+  assert.deepEqual([old.moved.get('apps/Deployment/one'), old.seen['apps/Deployment/one@one-c'].rollout], [1, 1]);
+});
+
 test('churn is measured against the size of the workload: more than twice its pods in an hour', () => {
   const replicaSets = [set('big-5c', 'big', 60 * 24)];
   const big = ['ReplicaSet', 'big-5c'];
@@ -662,6 +728,68 @@ test('churn is measured against the size of the workload: more than twice its po
   // A pod that ended does not count as one it has, but as one that was there.
   const ended = findChurn({ pods: [made('big-5c-x', big, -3, { phase: 'Failed' }), made('big-5c-y', big, -2, { phase: 'Succeeded' }), made('big-5c-z', big, -1)], replicaSets }, undefined, NOW);
   assert.deepEqual([ended.seen['apps/Deployment/big@big-5c'].size, ended.moved.get('apps/Deployment/big')], [1, 3]);
+});
+
+test('a workload of twenty pods churns with forty-one replaced, in one look or remembered across three', () => {
+  const replicaSets = [set('big-5c', 'big', 60 * 24)];
+  const big = ['ReplicaSet', 'big-5c'];
+  // Pod i was made i minutes after the first, and the twenty from `first` on are there now.
+  const pods = (n, first = 0) => Array.from({ length: n }, (_, i) => made(`big-5c-${i}`, big, -50 + i, { deleting: i < first || i >= first + 20 }));
+  assert.deepEqual(findChurn({ pods: pods(40), replicaSets }, undefined, NOW).problems, []);
+  const one = findChurn({ pods: pods(41), replicaSets }, undefined, NOW);
+  assert.deepEqual(one.problems.map(p => p.summary), ['Deployment apps/big: its pods keep being replaced (41 in the last hour)']);
+
+  // Three looks, each at the twenty pods of the moment. What the first two saw is remembered.
+  let look = findChurn({ pods: pods(20).slice(0, 20), replicaSets }, undefined, NOW);
+  look = findChurn({ pods: pods(40, 20).slice(20), replicaSets }, kept(look.seen), NOW);
+  assert.deepEqual([look.problems, look.moved.get('apps/Deployment/big')], [[], 40]);
+  look = findChurn({ pods: pods(41, 21).slice(21), replicaSets }, kept(look.seen), NOW);
+  assert.deepEqual(look.problems.map(p => p.replaced), [41]);
+  // Remembered are as many as it takes to see that, the oldest first, and not every pod there ever was.
+  const more = findChurn({ pods: pods(45, 25).reverse(), replicaSets }, undefined, NOW);
+  assert.deepEqual([more.problems[0].replaced, Object.keys(more.seen['apps/Deployment/big@big-5c'].pods).length], [45, 41]);
+  assert.equal(`big-5c-40@${after(-10)}` in more.seen['apps/Deployment/big@big-5c'].pods, true);
+  assert.equal(`big-5c-41@${after(-9)}` in more.seen['apps/Deployment/big@big-5c'].pods, false);
+});
+
+test('a workload that was scaled up and down again did not churn: it is measured against the largest size it had in the hour', () => {
+  const replicaSets = [set('web-7f', 'web', 60 * 24)];
+  const web = ['ReplicaSet', 'web-7f'];
+  const key = 'apps/Deployment/web@web-7f';
+  const first = made('web-7f-a', web, -60 * 24);
+  const added = ['b', 'c', 'd'].map(x => made(`web-7f-${x}`, web, -2));
+  // From one pod to four: three new pods of an old template, and four are there.
+  let look = findChurn({ pods: [first, ...added], replicaSets }, undefined, NOW);
+  assert.deepEqual([look.problems, look.seen[key].size, 'was' in look.seen[key]], [[], 4, false]);
+  // And back to one. The three are remembered, and so is that there were four.
+  look = findChurn({ pods: [first], replicaSets }, kept(look.seen), after(10));
+  assert.deepEqual([look.problems, look.seen[key].size, look.seen[key].was], [[], 1, [[4, after(10)]]]);
+
+  // The one pod that is left is then taken three times. Six new pods in the
+  // hour are no churn for the four there were.
+  for (const [minute, name] of [[20, 'e'], [30, 'f'], [40, 'g']]) {
+    look = findChurn({ pods: [made(`web-7f-${name}`, web, minute)], replicaSets }, kept(look.seen), after(minute + 5));
+  }
+  assert.deepEqual([look.problems, look.moved.get('apps/Deployment/web'), look.seen[key].was], [[], 6, [[4, after(10)]]]);
+  // An hour after it shrank it is measured against the one pod it has: the three are churn.
+  look = findChurn({ pods: [made('web-7f-g', web, 40)], replicaSets }, kept(look.seen), after(71));
+  assert.deepEqual([look.problems.map(p => p.replaced), 'was' in look.seen[key]], [[3], false]);
+
+  // Scaled down in steps, each size is remembered until it is an hour old,
+  // and one that a larger and later one covers is not.
+  const recent = { [`web-7f-b@${after(-2)}`]: after(-2) };
+  const steps = findChurn({ pods: [first], replicaSets }, { [key]: { born: 0, size: 4, was: [[5, after(-50)], [9, after(-70)]], pods: recent } }, NOW);
+  assert.deepEqual(steps.seen[key].was, [[5, after(-50)], [4, NOW]]);
+  assert.deepEqual(findChurn({ pods: [first], replicaSets }, kept(steps.seen), after(10)).seen[key].was, [[4, NOW]]);
+  const covered = findChurn({ pods: [first], replicaSets }, { [key]: { born: 0, size: 1, was: [[3, after(-30)], [4, after(-10)], [4, after(-20)]], pods: recent } }, NOW);
+  assert.deepEqual(covered.seen[key].was, [[4, after(-10)]]);
+  // Four sizes are remembered, the largest: a fifth step down is not, and neither is a fifth that is handed in.
+  const four = [[9, after(-40)], [8, after(-30)], [7, after(-20)], [6, after(-10)]];
+  assert.deepEqual(findChurn({ pods: [first], replicaSets }, { [key]: { born: 0, size: 5, was: four, pods: recent } }, NOW).seen[key].was, four);
+  assert.deepEqual(findChurn({ pods: [first], replicaSets }, { [key]: { born: 0, size: 1, was: [...four.slice(1), [5, after(-5)], [9, after(-1)]], pods: recent } }, NOW).seen[key].was, [...four.slice(1), [5, after(-5)]]);
+  // With no pod for a moment it keeps the size it had, and that is no step down.
+  const none = findChurn({ pods: [], replicaSets }, { [key]: { born: 0, size: 4, pods: recent } }, NOW);
+  assert.deepEqual([none.seen[key].size, 'was' in none.seen[key]], [4, false]);
 });
 
 test('a StatefulSet\'s pod counts each time it is made again, and a DaemonSet\'s template is as old as its oldest pod', () => {
@@ -715,8 +843,13 @@ test('what is no workload is not counted, and a memory that is not one is not be
       pods: { 'p@1': t, 'future@2': NOW + 5, 'old@3': NOW - 2 * 60 * 60_000, 'text@4': 'soon', [`${'x'.repeat(401)}`]: t },
       why: ['Fine', 'not fine!', 7, 'A', 'B', 'C', 'D'],
     },
-    'apps/Deployment/big@big-5c': { born: 5, size: 3.5, pods: { 'q@1': t }, why: 'none' },
-    'apps/Deployment/huge@x': { size: 1001, pods: { 'q@1': t } },
+    'apps/Deployment/big@big-5c': {
+      born: 5, size: 3.5, pods: { 'q@1': t }, why: 'none', rollout: -3,
+      was: [[4, t], [2000, t], [3, 'soon'], 'x', [5, NOW + 5], [6, NOW - 2 * 60 * 60_000], [1, t], [4.5, t], [7]],
+    },
+    'apps/Deployment/huge@x': { size: 1001, pods: { 'q@1': t }, was: 'four', rollout: 2.5 },
+    'apps/Deployment/marked@x': { born: 5, size: 1, rollout: 7, pods: { 'q@1': t, 'r@2': t } },
+    'apps/Deployment/ahead@x': { born: 5, size: 1, rollout: 1, pods: { 'future@1': NOW + 5, 'q@2': t } },
     '../../etc/passwd@x': { pods: { 'q@1': t } },
     'apps/Job/backup@x': { pods: { 'q@1': t } },
     'apps/Deployment/nothing@x': null,
@@ -726,22 +859,35 @@ test('what is no workload is not counted, and a memory that is not one is not be
     'apps/Deployment/none@x': {},
   }, NOW);
   assert.deepEqual(believed.seen, {
-    'apps/Deployment/web@web-7f': { born: null, size: 1, pods: { 'p@1': t }, why: ['Fine', 'A', 'B', 'C'] },
-    'apps/Deployment/big@big-5c': { born: 5, size: 1, pods: { 'q@1': t } },
-    'apps/Deployment/huge@x': { born: null, size: 1, pods: { 'q@1': t } },
+    'apps/Deployment/web@web-7f': { born: null, size: 1, rollout: 1, pods: { 'p@1': t }, why: ['Fine', 'A', 'B', 'C'] },
+    'apps/Deployment/big@big-5c': { born: 5, size: 1, was: [[4, t]], pods: { 'q@1': t } },
+    'apps/Deployment/huge@x': { born: null, size: 1, rollout: 1, pods: { 'q@1': t } },
+    'apps/Deployment/marked@x': { born: 5, size: 1, rollout: 2, pods: { 'q@1': t, 'r@2': t } },
+    'apps/Deployment/ahead@x': { born: 5, size: 1, rollout: 1, pods: { 'q@2': t } },
   });
   // A template of unknown age is taken for a new one: one pod of it is no replacement.
   assert.equal(believed.moved.get('apps/Deployment/web'), 0);
+  // A rollout has as many pods as are remembered at most, and a pod from
+  // after now is no pod of it that went.
+  assert.deepEqual([believed.moved.get('apps/Deployment/marked'), believed.moved.get('apps/Deployment/ahead')], [0, 0]);
 
   // The memory has an end: so many workloads, so many pods of each, so many in all.
   const many = Object.fromEntries(Array.from({ length: 450 }, (_, i) => [`apps/Deployment/w${i}@r`, { born: 0, size: 1, pods: Object.fromEntries(Array.from({ length: 50 }, (_, j) => [`p${j}@1`, t])) }]));
-  const bounded = findChurn({}, many, NOW).seen;
-  const sizes = Object.values(bounded).map(g => Object.keys(g.pods).length);
+  const bounded = findChurn({}, many, NOW);
+  const sizes = Object.values(bounded.seen).map(g => Object.keys(g.pods).length);
   assert.ok(sizes.every(n => n === 40), 'forty pods of a workload at most');
   assert.equal(sizes.length, 50, 'and two thousand in all');
-  // A workload that is in the cluster and has fifty new pods is counted, and remembered up to forty.
-  const live = findChurn({ pods: Array.from({ length: 50 }, (_, i) => made(`web-7f-${i}`, ['ReplicaSet', 'web-7f'], -1)), replicaSets }, undefined, NOW);
-  assert.equal(Object.keys(live.seen['apps/Deployment/web@web-7f'].pods).length, 40);
+  assert.equal(bounded.moved.size, 50, 'which is all that is read of a memory, too');
+  // A workload of one pod that is in the cluster and had fifty new pods is counted, and remembered up to forty.
+  const live = findChurn({ pods: Array.from({ length: 50 }, (_, i) => made(`web-7f-${i}`, ['ReplicaSet', 'web-7f'], -1, { deleting: i > 0 })), replicaSets }, undefined, NOW);
+  assert.deepEqual([live.moved.get('apps/Deployment/web'), Object.keys(live.seen['apps/Deployment/web@web-7f'].pods).length], [50, 40]);
+
+  // More workloads than the memory takes back: all are counted in this
+  // look, and what is handed out is what comes back whole with the next.
+  const crowd = Array.from({ length: 401 }, (_, i) => ({ set: set(`w${i}-1`, `w${i}`, 60 * 24), pod: made(`w${i}-1-a`, ['ReplicaSet', `w${i}-1`], -1) }));
+  const full = findChurn({ pods: crowd.map(w => w.pod), replicaSets: crowd.map(w => w.set) }, undefined, NOW);
+  assert.deepEqual([full.moved.size, Object.keys(full.seen).length], [401, 400]);
+  assert.deepEqual(findChurn({}, kept(full.seen), NOW).seen, full.seen);
 });
 
 /** A workload of one pod that was replaced `times` times, as one look shows it. */
@@ -765,21 +911,44 @@ test('three workloads churning at once are one problem of the cluster, and each 
   ]);
 });
 
-test('churn explains a Deployment without a pod, and nothing else', () => {
-  const down = name => ({ key: `deployment/apps/${name}`, kind: 'Deployment', namespace: 'apps', name, summary: `Deployment apps/${name}: 0 of 1 ready` });
+test('churn explains a Deployment that lost its pod when one was taken, and nothing else', () => {
+  // Unavailable for so many minutes. The last pod of a workload that churned
+  // three times was made 28 minutes ago, of one that did twice 29.
+  const down = (name, minutes) => ({
+    key: `deployment/apps/${name}`, kind: 'Deployment', namespace: 'apps', name, summary: `Deployment apps/${name}: 0 of 1 ready`,
+    ...(minutes === undefined ? {} : { since: ago(minutes) }),
+  });
   const crash = { key: 'pod/apps/Deployment/a', kind: 'Deployment', namespace: 'apps', name: 'a', pod: 'a-1-9', summary: 'Deployment apps/a: CrashLoopBackOff' };
-  const problems = [down('a'), down('calm'), down('still'), crash];
+  const problems = [down('a', 28), down('calm', 29), down('still', 28), crash];
 
   const one = findChurn(together(churning('a', 3), churning('calm', 2)), undefined, NOW);
-  assert.deepEqual(underChurn(problems, one), [{ ...down('a'), under: 'churn/apps/Deployment/a' }, down('calm'), down('still'), crash]);
+  assert.deepEqual([one.last.get('apps/Deployment/a'), one.last.get('apps/Deployment/calm')], [after(-28), after(-29)]);
+  assert.deepEqual(underChurn(problems, one), [{ ...down('a', 28), under: 'churn/apps/Deployment/a' }, down('calm', 29), down('still', 28), crash]);
 
   // While the whole cluster churns, a Deployment one of whose pods was taken
   // is explained too; one whose pods nobody touched is down for its own reason.
   const rolled = { replicaSets: [set('rolled-2', 'rolled', 5)], pods: [made('rolled-2-a', ['ReplicaSet', 'rolled-2'], -4)] };
-  const all = findChurn(together(churning('a', 3), churning('b', 3), churning('c', 3), churning('calm', 2), churning('still', 0), rolled), undefined, NOW);
+  // One pod of it was taken forty minutes ago, and a new pod template came five minutes ago.
+  const mixed = {
+    replicaSets: [set('mixed-1', 'mixed', 60 * 24), set('mixed-2', 'mixed', 5)],
+    pods: [made('mixed-1-a', ['ReplicaSet', 'mixed-1'], -40, { deleting: true }), made('mixed-2-a', ['ReplicaSet', 'mixed-2'], -4)],
+  };
+  const all = findChurn(together(churning('a', 3), churning('b', 3), churning('c', 3), churning('calm', 2), churning('still', 0), rolled, mixed), undefined, NOW);
   assert.deepEqual(underChurn(problems, all).map(p => p.under), ['churn/apps/Deployment/a', 'churn/cluster', undefined, undefined]);
   // A rollout is no pod that was taken.
-  assert.deepEqual(underChurn([down('rolled')], all), [down('rolled')]);
+  assert.deepEqual(underChurn([down('rolled', 4)], all), [down('rolled', 4)]);
+  assert.deepEqual([all.moved.get('apps/Deployment/mixed'), all.last.get('apps/Deployment/mixed')], [1, after(-40)]);
+  assert.deepEqual(underChurn([down('mixed', 4), down('mixed', 40)], all).map(p => p.under), [undefined, 'churn/cluster']);
+
+  // A pod that was replaced before the Deployment became unavailable does
+  // not explain why it is: it may be a quota that lets no pod be made. That
+  // holds while the cluster churns and while the Deployment itself does.
+  assert.deepEqual(underChurn([down('calm', 20), down('a', 20)], all).map(p => p.under), [undefined, undefined]);
+  // The replacement is made in the second the pod is taken, and the
+  // Deployment may say so up to a minute later.
+  assert.deepEqual(underChurn([down('calm', 28.5), down('calm', 28), down('calm', 27.9)], all).map(p => p.under), ['churn/cluster', 'churn/cluster', undefined]);
+  // One replaced since explains it too, and one that does not say since when is not explained.
+  assert.deepEqual(underChurn([down('calm', 45), down('calm')], all).map(p => p.under), ['churn/cluster', undefined]);
 
   // Without churn nothing is touched.
   const quiet = findChurn(together(churning('calm', 2)), undefined, NOW);
@@ -838,6 +1007,8 @@ async function fakeStore(answer) {
       asked.push({ method: req.method, path: req.url, type: req.headers['content-type'], form });
       const out = answer(form, req);
       if (out.redirect) return res.writeHead(302, { location: out.redirect }).end();
+      // A store that sends exactly this much and then keeps the line open.
+      if (out.held !== undefined) return res.writeHead(out.status ?? 200, { 'content-type': 'text/plain' }).write(out.held);
       if (out.status) return res.writeHead(out.status, { 'content-type': 'text/plain' }).end(out.text ?? '');
       res.writeHead(200, { 'content-type': 'application/stream+json' });
       // A store that never stops sending, until the caller hangs up.
@@ -901,6 +1072,7 @@ test('a log search asks the store for one namespace and a bounded time, and hand
     assert.equal(tool.annotations.readOnlyHint, true);
     assert.deepEqual(tool.inputSchema.required, ['namespace']);
     assert.equal((await tool.run({ namespace: 'aemtli', query: 'first' })).lines.length, 4);
+    assert.equal(store.asked.at(-1).form.query, 'first', 'and the query went to the store');
   } finally {
     await store.close();
   }
@@ -988,6 +1160,25 @@ test('a log search returns the newest 200 lines and 64 KB at most, each line cut
     rows = [{ _time: second(1), _msg: 'm', pod: 'p'.repeat(300), container: 'c'.repeat(300) }];
     const [named] = (await cluster.search({ namespace: 'aemtli' })).lines;
     assert.deepEqual([named.pod.length, named.container.length], [253, 253]);
+    // They are fields of the store all the same, and a query can put a log
+    // line into them: blanked like one, before the cut.
+    const token = `ghp_${'d4'.repeat(18)}`;
+    rows = [{ _time: second(1), _msg: 'm', pod: `password=hunter2 ${'p'.repeat(300)}`, container: `c ${token}` }];
+    const [filled] = (await cluster.search({ namespace: 'aemtli' })).lines;
+    assert.deepEqual([filled.pod.slice(0, 20), filled.pod.length, filled.container], ['password=[blanked] p', 253, 'c [a token, blanked]']);
+    // So is the time: it is handed out when it is one as the store writes
+    // it, down to its nanoseconds, and left out when a query made something
+    // else of it.
+    rows = [
+      { _time: second(1), _msg: 'dated' },
+      { _time: '2026-10-18T11:59:58.123456789Z', _msg: 'to the nanosecond' },
+      { _time: token, _msg: 'a token for a time' },
+      { _time: `${second(2)} and ${token}`, _msg: 'a time and more' },
+      { _time: 7, _msg: 'a number' },
+      { _msg: 'none' },
+      { _time: '2026-10-18T13:59:58+02:00', _msg: 'not in UTC, which is not how the store writes' },
+    ];
+    assert.deepEqual((await cluster.search({ namespace: 'aemtli' })).lines.map(l => l.time), [second(1), '2026-10-18T11:59:58.123456789Z', '', '', '', '', '']);
   } finally {
     await store.close();
   }
@@ -995,11 +1186,12 @@ test('a log search returns the newest 200 lines and 64 KB at most, each line cut
 
 test('a log search that counts returns the rows as the query ordered them', async () => {
   const token = `ghp_${'b2'.repeat(18)}`;
-  const store = await fakeStore(() => [
+  let rows = [
     { pod: 'web-1', 'count(*)': '31' },
     { pod: 'gateway-2', 'count(*)': '20' },
     { pod: `odd ${token}`, 'count(*)': '1' },
-  ]);
+  ];
+  const store = await fakeStore(() => rows);
   try {
     const found = await searching(store).search({ namespace: 'aemtli', query: 'error | stats by (pod) count() | sort by (count(*)) desc' });
     assert.deepEqual(found.lines, [
@@ -1009,6 +1201,26 @@ test('a log search that counts returns the rows as the query ordered them', asyn
     ]);
     const first = await searching(store).search({ namespace: 'aemtli', limit: 2 });
     assert.deepEqual([first.lines.map(l => l.row.slice(8, 13)), first.cut], [['web-1', 'gatew'], 'the first 2 of the 3 the store returned']);
+
+    // Counts by the hour have a time and are no log lines for that: the
+    // order is the query's, by count here, and the first rows are kept.
+    rows = [
+      { _time: '2026-10-18T10:00:00Z', 'count(*)': '31' },
+      { _time: '2026-10-18T08:00:00Z', 'count(*)': '20' },
+      { _time: '2026-10-18T09:00:00Z', 'count(*)': '1' },
+    ];
+    const hourly = await searching(store).search({ namespace: 'aemtli', query: 'error | stats by (_time:1h) count() | sort by (count(*)) desc', limit: 2 });
+    assert.deepEqual(hourly.lines, [
+      { time: '2026-10-18T10:00:00Z', row: '{"_time":"2026-10-18T10:00:00Z","count(*)":"31"}' },
+      { time: '2026-10-18T08:00:00Z', row: '{"_time":"2026-10-18T08:00:00Z","count(*)":"20"}' },
+    ]);
+    assert.equal(hourly.cut, 'the first 2 of the 3 the store returned');
+    // A row's time is handed out only if it is one; the row itself is blanked.
+    rows = [{ _time: token, hits: '3' }];
+    assert.deepEqual((await searching(store).search({ namespace: 'aemtli' })).lines, [{ time: '', row: '{"_time":"[a token, blanked]","hits":"3"}' }]);
+    // Log lines a query took the time from cannot be put in order, and keep the store's.
+    rows = [{ _msg: 'b' }, { _msg: 'a' }];
+    assert.deepEqual((await searching(store).search({ namespace: 'aemtli', query: '* | fields _msg' })).lines, [{ time: '', line: 'b' }, { time: '', line: 'a' }]);
   } finally {
     await store.close();
   }
@@ -1044,6 +1256,18 @@ test('a log store that refuses, breaks, sends rubbish or sends too much does not
     const flood = await cluster.search({ namespace: 'aemtli', limit: 3 });
     const read = Number(/of the (\d+) the store returned/.exec(flood.cut)[1]);
     assert.ok(read > 4000 && read <= Math.ceil(4 * 1024 * 1024 / line.length), `${read} lines were read`);
+
+    // A store that sends exactly as much as is read and then keeps the line
+    // open: the search has its lines and does not wait for one more piece.
+    // This one would wait three seconds, not thirty.
+    const impatient = searching(store, { fetchImpl: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(3_000) }) });
+    const frame = JSON.stringify({ _time: '2026-10-18T11:00:00Z', _msg: '' }).length + 1;
+    const kilobyte = `${JSON.stringify({ _time: '2026-10-18T11:00:00Z', _msg: 'm'.repeat(1024 - frame) })}\n`;
+    answer = () => ({ held: kilobyte.repeat(4096) });
+    assert.equal((await impatient.search({ namespace: 'aemtli', limit: 3 })).cut, 'the newest 3 of the 4096 the store returned');
+    // The same for a refusal as long as what is read of one.
+    answer = () => ({ status: 400, held: 'x'.repeat(4096) });
+    await assert.rejects(() => impatient.search({ namespace: 'aemtli' }), err => err.status === 400 && /^the log store answered 400: x{300}$/.test(err.message));
   } finally {
     await store.close();
   }
