@@ -21,9 +21,22 @@ spec:
         app.kubernetes.io/part-of: aemtli
         aemtli.sapn.ch/recipe: hello
     spec:
-      # A failed run is not retried: a second attempt costs tokens again and
-      # usually fails the same way. The run page says why it failed.
-      backoffLimit: 0
+      # A run that failed is not tried again: a second attempt costs tokens
+      # again and usually fails the same way, and the run page says why it
+      # failed. A pod the cluster took (a drained node, an eviction, a volume
+      # that went away) is: the command's exit code tells the two apart, see
+      # "A chore whose pod is lost" in the README.
+      backoffLimit: 2
+      podFailurePolicy:
+        rules:
+          - action: Ignore
+            onPodConditions:
+              - type: DisruptionTarget
+          - action: FailJob
+            onExitCodes:
+              containerName: run
+              operator: In
+              values: [1, 2, 70]
       activeDeadlineSeconds: 1800
       ttlSecondsAfterFinished: 604800
       template:

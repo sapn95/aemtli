@@ -620,6 +620,54 @@ events only for a new problem. A run that finds nothing new uses no tokens.
 What it cannot put right waits for a fix in git, which goose can propose in
 the chat with the same tools.
 
+## A chore whose pod is lost
+
+A Job can give a chore a second pod. It should when the cluster took the
+first one: a node was drained, the pod was evicted, its volume went away. It
+should not when the chore ran and failed, because that run is on the
+dashboard with its reason, and a second run would do the same work again and
+spend the same tokens. `aemtli run` and `aemtli job` say which it was with
+their exit code:
+
+| Exit code | What happened | A second pod |
+| --- | --- | --- |
+| 0 | the run succeeded, or finished degraded and said what was missing | no |
+| 2 | nothing ran: a recipe's name or a setting is wrong | no |
+| 70 | the run failed, and its record says why | no |
+| 75 | the run could not be written down: the volume is gone, full or read-only | yes |
+| 143 | the pod was told to stop (SIGTERM), and the run is recorded as stopped | yes |
+| any other | the pod died without a word: killed, out of memory, its node gone | yes |
+
+A CronJob reads that with a pod failure policy and a small `backoffLimit`,
+as the example's CronJobs do:
+
+```yaml
+jobTemplate:
+  spec:
+    backoffLimit: 2
+    podFailurePolicy:
+      rules:
+        # The cluster took the pod (a drain, an eviction, a preemption):
+        # another pod, and this one does not count against backoffLimit.
+        - action: Ignore
+          onPodConditions:
+            - type: DisruptionTarget
+        # The chore failed and said so, or could not start: no second try.
+        - action: FailJob
+          onExitCodes:
+            containerName: run
+            operator: In
+            values: [1, 2, 70]
+```
+
+1 is on the list for a crash of the runner itself, which a second pod would
+repeat. `activeDeadlineSeconds` still ends the Job, however many pods it had.
+
+A run that a lost pod left at "running" is closed as failed when the next run
+of the chore starts, so the dashboard shows the run that was cut and the one
+that did the work. The second pod starts from what the first one saved: a
+job that acts outward calls `ctx.saveState()` after each step.
+
 ## Logs
 
 Every pod writes one line per event to stdout, as JSON with the same fields
