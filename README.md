@@ -695,9 +695,10 @@ the chat with the same tools.
 
 `aemtli mcp-fixes` hands a chore the cluster's manifests as they stand in
 the GitOps repository, and two ways to change them. A fix as whole files
-becomes a pull request that a person merges. A number that only has to go
-up, such as a memory limit after a kill or a probe's timeout, becomes a pull
-request that ämtli merges itself once its checks are green.
+becomes a pull request that a person merges, unless all it changes is such a
+number as below, in a folder where ämtli may merge on its own. A number that
+only has to go up, such as a memory limit after a kill or a probe's timeout,
+becomes a pull request that ämtli merges itself once its checks are green.
 
 | Tool | |
 | --- | --- |
@@ -733,8 +734,10 @@ itself:
   names. Every check on that commit is green, at least one passed, and
   every one was read. GitHub calls the pull request clean, and the branch
   has not changed a file of the fix since the fix was written. Every file
-  lies in a free folder, and the judge below calls the whole change
-  harmless.
+  is a manifest in a free folder, at a path the tools would take as well,
+  and the judge below calls the whole change harmless. The pull request is
+  read once more just before the merge: GitHub holds the merge to its head,
+  but not to the branch it goes into, which can be changed.
 - The words of the caller are data. `problem` and `why` stand in the pull
   request inside a fence, where GitHub shows them letter for letter, and
   `why` under a line that says it is ämtli's own reasoning and that no
@@ -746,7 +749,10 @@ itself:
 The judge (`src/mcp/fix-judge.mjs`) compares each file before and after. A
 change is harmless when at most four values differ in all, each is on the
 list below, each goes up to at most twice what it was and at most to its
-cap, no request ends above its limit, and no other byte of the file differs.
+cap, a request goes up only where its limit stands beside it and not above
+it, and no other byte of the file differs. A file is judged as it stands: a
+request's limit can be somewhere else, in the base a patch is laid over or
+in a LimitRange, and a request without its limit in view waits for a person.
 
 | Value | Cap |
 | --- | --- |
@@ -777,25 +783,31 @@ waits for a person. So does a document with an anchor, an alias, a tag, a
 merge key or a YAML directive, a value inside `{ ... }` or `[ ... ]`, a
 `kustomization.yaml` and a Helm values file. `fixes_find` lists these
 values for the documents of one kind and name, each with the container it
-belongs to and how far a raise would take it (`upTo`, `null` when not at
-all).
+belongs to and how far a raise would take it (`upTo`, in the value's own
+unit, `null` when not at all). A document `fixes_raise` cannot change at
+all, in a file the judge does not rule on or as one of two documents of one
+kind and name in a file, has `null` everywhere and says why in `held`.
 
 Harmless means that the manifest stays valid and only grows within its
-bounds. It does not mean that the cluster has room. A larger request, or a
-larger limit on a container that names no request (Kubernetes then takes
-the limit as the request), can leave a pod Pending. The deployment's heal
-job takes a raise back when the workload is worse off after it.
+bounds. It does not mean that the cluster takes the new pod. A larger
+request, or a larger limit on a container that names no request (Kubernetes
+then takes the limit as the request), can leave a pod Pending. A LimitRange
+or a ResourceQuota of the namespace can refuse it outright: the Deployment
+is accepted, its new pods are not, and the rollout stalls with the reason in
+the events. A client that merges a raise watches the workload afterwards, as
+the deployment's heal job does, and takes the raise back when it is worse
+off.
 
 When `fixes_merge` does not merge, it answers `{ merged: false, why,
 detail }` with the first of these that holds:
 
 | `why` | |
 | --- | --- |
-| `moved` | the head is not the commit the caller named |
+| `moved` | the head is not the commit the caller named, or the pull request changed while it was judged |
 | `red` | a check failed, which is told at once, or all are in and none passed |
 | `pending` | a check is still to come, none has reported yet, or not all could be read |
 | `not-clean` | GitHub does not call it clean (a draft, a conflict, behind its base), or the branch changed a file of the fix since it was written |
-| `not-free-folder` | a file lies outside `FIXES_FREE_FOLDERS` |
+| `not-free-folder` | a file lies outside `FIXES_FREE_FOLDERS`, or at a path the tools would not take: a name that begins with a dot, a file that does not end in `.yaml` or `.yml` |
 | `not-harmless` | the judge's reasons, a description without the line that names the fix's problem, or more than one commit, which is said before the folder is looked at |
 | `limit` | the day's merges are used up, or the same problem was fixed less than a day ago |
 
@@ -806,20 +818,33 @@ The counts hold whatever the caller does. `FIXES_MAX_OPEN` fixes may be open
 at once, reverts included, and one per problem (`key`): `fixes_propose` and
 `fixes_raise` open nothing beyond that and name the fixes that are open.
 `fixes_merge` merges `FIXES_MAX_PER_DAY` fixes in 24 hours, counting every
-merged fix whoever merged it, and no second one for the same problem within
-a day.
+merged fix whoever merged it, a revert too, and no second one for the same
+problem within a day. The counts are read from GitHub before each write, so
+the server takes its writes one after another. That holds within one
+process, and a gateway starts a process for each session, so run this
+server's gateway with `GATEWAY_MAX_SESSIONS=1`.
+
+When GitHub's answer to a new pull request does not come (a timeout, a
+gateway in between that gave up), the server asks for the pull request by
+its branch. If that gets no answer either, the branch stays and the call
+fails: deleting the branch would close a pull request that may be there.
 
 `fixes_revert` takes a merged fix back: a pull request that puts every file
 it changed back to what it was, if the branch still holds exactly what the
 fix wrote. `fixes_merge` merges it when it is the exact undoing of a fix
-that was harmless itself. A revert is not counted, and no count stops one.
+that was harmless itself. No count stops a revert: `fixes_revert` opens one
+however many fixes are open, and `fixes_merge` does not hold it to the day's
+number. Once merged it counts for the fixes after it, like any merged fix,
+because whether a pull request takes another back stands in its text, and a
+text can be edited.
 
 One thing this cannot rule out: between its last look and GitHub's own
 merge the branch can move, and GitHub has no way to merge onto a named
 commit. A change to a file of the fix that reaches the branch in that
 moment is combined with the fix by GitHub, and nobody judged the two
-together. Branch protection applies as for anyone: a required check that
-is red stops the merge.
+together. Likewise a person who points the pull request at another branch
+in that moment gets the merge there. Branch protection applies as for
+anyone: a required check that is red stops the merge.
 
 The tools are made to be allowed in the gateway's policy. Three of them
 only open pull requests, and what `fixes_merge` merges is decided by the
@@ -971,9 +996,11 @@ suffixes Kubernetes adds: `aemtli-mcp-epost-7c9f8d6b5-x2x4q` is `epost`.
 and renew it, as
 `{"status":{"tool":"verify-login"},"login":{"tool":"login","arguments":{"force":true}}}`.
 `GATEWAY_NAME` is the name it logs under (see Logs), `STOP_GRACE_SECONDS`
-how long running tools get to finish when the pod is stopped. Every other
-variable passes through to the MCP server, which is how it gets its
-credentials.
+how long running tools get to finish when the pod is stopped.
+`GATEWAY_MAX_SESSIONS` (8) is how many sessions it serves at once, each
+with a server process of its own; a new session past that closes the
+oldest. The fixes server wants 1. Every other variable passes through to
+the MCP server, which is how it gets its credentials.
 
 `aemtli mcp-kanban`: `KANBAN_URL` (the byge board inside the cluster, e.g.
 `http://kanban.kanban.svc.cluster.local:17808`), and for byge's service

@@ -6,10 +6,12 @@
 // strangers. What it asks for is never trusted on its word, so there are two
 // lanes, and neither depends on who is asking:
 //
-// - A fix as whole files (fixes_propose) only ever becomes a pull request,
-//   and only in the folders of FIXES_FOLDERS. A person reads it and merges
-//   it. No file is added, removed or renamed, and nothing outside the
-//   manifests folder can be named.
+// - A fix as whole files (fixes_propose) becomes a pull request, and only in
+//   the folders of FIXES_FOLDERS. A person reads it and merges it, unless the
+//   judge calls the change harmless and its folder is one of
+//   FIXES_FREE_FOLDERS as well: then it is merged like a raise, because the
+//   diff is all that counts. No file is added, removed or renamed, and
+//   nothing outside the manifests folder can be named.
 // - A raise (fixes_raise) carries no text of the caller's into a file at
 //   all: it names a value that is there and a higher number, and the server
 //   writes that one token. fixes_merge then merges it without a person, and
@@ -25,7 +27,10 @@
 // harmless too.
 //
 // The bounds hold whatever the caller does: a number of open fixes, a number
-// of merges a day, and one fix per problem at a time.
+// of merges a day, and one fix per problem at a time. They are counted on
+// GitHub before a pull request is opened or merged, so writes are taken one
+// at a time. That holds within one process, and a gateway starts one process
+// per session: the gateway of this server runs with GATEWAY_MAX_SESSIONS=1.
 //
 // The caller's words (the problem, the reason) are data. They stand in the
 // pull request inside a fence, where GitHub shows them letter for letter,
@@ -41,8 +46,9 @@
 // Checks and Commit statuses to read, and nothing else, so no Workflows and
 // no Administration.
 
+import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
-import { MAX_VALUES, judgeFix, raiseValue, readDocuments, yamlProblem } from './fix-judge.mjs';
+import { MAX_VALUES, judgeFix, raiseValue, readDocuments, whyNotAManifest, yamlProblem } from './fix-judge.mjs';
 import { CLEAN, SHA, githubCall, notGreen, readChecks, readPages } from './github.mjs';
 
 /** Every branch of a fix begins with this; nothing else is ever merged here. */
@@ -163,6 +169,20 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
 
   const call = githubCall({ token: typeof token === 'function' ? token : () => token, api, fetchImpl, timeoutMs });
   const r = `/repos/${repo}`;
+  const owner = repo.split('/')[0];
+
+  // Writes are taken one at a time. Each counts what is open or merged on
+  // GitHub before it opens or merges, and two at once would both find room
+  // for one more.
+  let last = Promise.resolve();
+  const oneAtATime = work => {
+    const turn = last.then(work);
+    last = turn.catch(() => {});
+    return turn;
+  };
+  // The merges this process made in the last day, so that a list GitHub has
+  // not brought up to date yet still counts them.
+  const mergedHere = [];
   const full = rel => `${root}/${rel}`;
   const short = whole => whole.slice(root.length + 1);
   const stamp = () => now().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
@@ -324,7 +344,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
   /** What a fix changes, a line for each value of a harmless change and for each file of any other. */
   const changeLines = (verdict, paths) => (verdict.harmless ? verdict.changes.map(c => `${c.path}: ${c.at} ${c.from} -> ${c.to}`) : paths);
 
-  /** One commit on a branch of its own, and the pull request for it. The branch is taken back if the pull request cannot be opened. */
+  /**
+   * One commit on a branch of its own, and the pull request for it. The
+   * branch is taken back if GitHub refused the pull request.
+   */
   async function publish({ onto, changed, branch, title, message, body, verdict }) {
     const tree = await call('POST', `${r}/git/trees`, { base_tree: onto.tree, tree: changed.map(file => ({ path: file.path, mode: PLAIN, type: 'blob', sha: file.sha })) });
     const commit = await call('POST', `${r}/git/commits`, { message, tree: tree.sha, parents: [onto.sha] });
@@ -333,6 +356,18 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       const pull = await call('POST', `${r}/pulls`, { title, head: branch, base, body });
       return { number: pull.number, url: pull.html_url, branch, sha: commit.sha, verdict };
     } catch (err) {
+      // GitHub may have opened the pull request and its answer been lost on
+      // the way: a timeout, a gateway in between that gave up. Then the branch
+      // is its head, and deleting the branch would close it. So unless GitHub
+      // said no, the open pull requests are asked, and without an answer the
+      // branch stays: a branch nobody looks at is the lesser harm.
+      const refused = err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429;
+      if (!refused) {
+        const opened = await call('GET', `${r}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`).catch(() => null);
+        const pull = Array.isArray(opened) ? opened.find(one => one?.head?.ref === branch && one.head.sha === commit.sha) : undefined;
+        if (pull) return { number: pull.number, url: pull.html_url, branch, sha: commit.sha, verdict };
+        throw err;
+      }
       // A branch without a pull request is a branch nobody will look at.
       // Taking it back is best effort: the reason to tell is the one that
       // failed.
@@ -354,7 +389,9 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       changed.push({ path: full(pair.path), sha: blob.sha });
     }
     const paths = pairs.map(pair => pair.path);
-    const branch = `${PREFIX}${slug(said.key)}-${stamp()}`;
+    // Two keys can make the same slug ("api timeout", "api-timeout"), and a
+    // branch has to be new: a short hash of the key keeps them apart.
+    const branch = `${PREFIX}${slug(said.key)}-${createHash('sha256').update(said.key).digest('hex').slice(0, 8)}-${stamp()}`;
     const where = `ämtli proposes this for a problem it found in the cluster. What the problem is, and why this should help, is in the pull request of the branch ${branch}.`;
     return publish({
       onto,
@@ -450,12 +487,15 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       const got = (await call('GET', `${r}/pulls?state=closed&sort=updated&direction=desc&per_page=${PER_PAGE}&page=${page}`)) ?? [];
       for (const pr of got) {
         if (!isFix(pr) || !pr.merged_at || Date.parse(pr.merged_at) <= since) continue;
-        const found = marker(pr.body);
-        // Taking a fix back is not a fix. One whose line is gone still counts.
-        if ((found?.revertOf ?? null) === null) merged.push({ number: pr.number, key: found?.key ?? null });
+        // Every merged fix counts, one that took another back as well: what a
+        // pull request says it is stands in its text, and text can be edited.
+        merged.push({ number: pr.number, key: marker(pr.body)?.key ?? null });
       }
       if (got.length < PER_PAGE || Date.parse(got.at(-1).updated_at) <= since) break;
       if (page === MAX_PAGES) return `more pull requests were closed in the last 24 hours than ämtli reads (${MAX_PAGES * PER_PAGE}), so it cannot count its fixes among them.`;
+    }
+    for (const fix of mergedHere) {
+      if (fix.at > since && !merged.some(one => one.number === fix.number)) merged.push({ number: fix.number, key: fix.key });
     }
     const twin = merged.find(fix => fix.key === key);
     if (twin) return `#${twin.number} was merged for the same problem less than 24 hours ago; a second fix for it waits for a person.`;
@@ -469,7 +509,7 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
     return number;
   };
 
-  return {
+  const fixes = {
     /** The two lists of folders, as they were set. */
     folders: () => ({ propose: proposeIn, free: freeIn }),
 
@@ -512,8 +552,16 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
             if (err.status !== 400 && err.status !== 409) throw err;
             read = { error: err.message };
           }
-          if (read.error) skipped.push({ path: file.path, why: read.error });
-          else found.push(...read.documents.filter(doc => doc.kind === kind && doc.name === name).map(doc => ({ path: file.path, ...doc })));
+          if (read.error) {
+            skipped.push({ path: file.path, why: read.error });
+            return;
+          }
+          const docs = read.documents.filter(doc => doc.kind === kind && doc.name === name);
+          // A raise names its document by kind and name, in a file the judge
+          // rules on. What fixes_raise would refuse is not offered.
+          const held = whyNotAManifest(file.path)
+            ?? (docs.length > 1 ? `the file holds ${docs.length} documents that are ${brief(kind)} ${brief(name)}, and a raise tells them apart by kind and name alone` : null);
+          found.push(...docs.map(doc => (held ? { path: file.path, ...doc, knobs: doc.knobs.map(knob => ({ ...knob, upTo: null })), held } : { path: file.path, ...doc })));
         }));
       }
       const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.index - b.index);
@@ -612,8 +660,10 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
      * why, detail }`. The first of these that holds is the one told: moved,
      * red (a check failed, which is said at once, or all are in and none
      * passed), pending (a check is still to come), not-clean,
-     * not-free-folder, not-harmless, limit. So the last three are only ever
-     * said of a pull request whose checks are green.
+     * not-free-folder, not-harmless, limit, and moved again for a pull
+     * request that changed while it was judged. So not-free-folder,
+     * not-harmless and limit are only ever said of a pull request whose
+     * checks are green.
      */
     async merge({ number, sha } = {}) {
       pullNumber(number);
@@ -665,16 +715,24 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
         if (stale) return no('not-clean', `${base} changed ${brief(stale.path)} after #${number} was written, so the fix has to be written again.`);
       }
 
-      const outside = change.files.find(file => !freeIn.includes(folderOf(file.path)));
-      if (outside) return no('not-free-folder', `#${number} changes ${brief(outside.path)}, and ämtli merges on its own only under ${root} in ${freeIn.length ? freeIn.join(', ') : 'no folder at all'}.`);
+      // The paths the tools take, and no others: a manifest in a free folder,
+      // plain names all the way down, nothing hidden behind a dot.
+      const outside = change.files.find(file => !freeIn.includes(folderOf(file.path)) || !isManifest(short(file.path)));
+      if (outside) return no('not-free-folder', `#${number} changes ${brief(outside.path)}, and ämtli merges on its own only manifests under ${root} in ${freeIn.length ? freeIn.join(', ') : 'no folder at all'}, named in plain names and ending in .yaml or .yml.`);
       const found = marker(pr.body);
       if (!found) return no('not-harmless', `#${number} no longer carries the line ämtli writes under a fix, so ämtli does not rule on it.`);
       const harm = found.revertOf === null ? await whyNotHarmless(change) : await whyNotItsUndoing(change, found.revertOf);
       if (harm) return no('not-harmless', harm);
-      // Taking a fix back is always possible: it is not counted, and no count stops it.
+      // Taking a fix back is always possible: no count stops it, though it
+      // counts for the fixes after it.
       const limit = found.revertOf === null ? await whyNotToday(found.key) : null;
       if (limit) return no('limit', limit);
 
+      // GitHub's merge holds the head to `sha`, but not the branch the pull
+      // request goes into, which can be changed. So the last look at it comes
+      // just before the merge.
+      pr = await call('GET', where);
+      if (pr.state !== 'open' || pr.head?.sha !== sha || pr.base?.ref !== base) return no('moved', `#${number} changed while it was being judged.`);
       let done;
       try {
         done = await call('PUT', `${where}/merge`, { sha, merge_method: 'rebase' });
@@ -686,6 +744,8 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
         throw err;
       }
       if (!done?.merged) return no('not-clean', `GitHub did not merge #${number}: ${told(done?.message ?? 'it gave no reason')}`);
+      const at = now().getTime();
+      mergedHere.splice(0, mergedHere.length, ...mergedHere.filter(fix => fix.at > at - DAY), { number, key: found.key, at });
       // The branch has done its work. Leaving it is harmless, so this is best effort.
       await call('DELETE', `${r}/git/refs/heads/${encodeURIComponent(pr.head.ref)}`).catch(() => {});
       return { merged: true, number, sha: done.sha };
@@ -747,6 +807,11 @@ export function createFixes({ repo, path, base = 'main', folders, freeFolders, m
       });
     },
   };
+  for (const name of ['propose', 'raise', 'merge', 'revert']) {
+    const work = fixes[name];
+    fixes[name] = args => oneAtATime(() => work(args));
+  }
+  return fixes;
 }
 
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -788,7 +853,8 @@ export function fixTools(fixes) {
     {
       name: 'fixes_find',
       description: 'Finds the documents of one folder that are a given kind and name, each with the values that may be raised: where ("at"), what stands there ("value"), '
-        + 'the container it belongs to, and how far fixes_raise would take it ("upTo", null if not at all).',
+        + 'the container it belongs to, and how far fixes_raise would take it ("upTo", null if not at all). '
+        + 'A document fixes_raise cannot change at all says why in "held".',
       inputSchema: obj({ folder, kind: text('e.g. "Deployment".'), name: text('The document\'s metadata.name.') }, ['folder', 'kind', 'name']),
       annotations: read,
       run: a => fixes.find(a),
@@ -841,8 +907,8 @@ export function fixTools(fixes) {
     {
       name: 'fixes_merge',
       description: 'Merges one fix, if its head is still the commit given, every check on it is green, and all it changes is harmless and in a free folder. '
-        + 'Otherwise it answers why not, the first of these that holds: moved (the head is another commit), red (a check failed), pending (a check is still to come), '
-        + 'not-clean, not-free-folder, not-harmless, limit.',
+        + 'Otherwise it answers why not, the first of these that holds: moved (the head is another commit, or the pull request changed while it was judged), '
+        + 'red (a check failed), pending (a check is still to come), not-clean, not-free-folder, not-harmless, limit.',
       inputSchema: obj({
         number: { type: 'integer', minimum: 1 },
         sha: text('The head commit of the fix, in full, as fixes_propose, fixes_raise or fixes_revert answered it.'),
@@ -852,7 +918,8 @@ export function fixTools(fixes) {
     },
     {
       name: 'fixes_revert',
-      description: 'Takes a merged fix back, as a pull request: every file it changed goes back to what it was before. fixes_merge merges that too, if the fix was a harmless one.',
+      description: 'Takes a merged fix back, as a pull request: every file it changed goes back to what it was before. fixes_merge merges that too, if the fix was a harmless one. '
+        + 'It is opened however many fixes are open: taking a change back is always possible.',
       inputSchema: obj({ number: { type: 'integer', minimum: 1 } }, ['number']),
       annotations: write,
       run: a => fixes.revert(a),

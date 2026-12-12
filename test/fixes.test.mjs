@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { setImmediate } from 'node:timers';
@@ -13,6 +13,9 @@ import { serveStdio } from '../src/mcp/stdio.mjs';
 import { APP_TOKEN, fakeGitHub } from './fixtures/fake-github.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/aemtli.mjs', import.meta.url));
+
+/** The branch of a fix: the key in letters as `slugged` says, a short hash of the key, and the second. */
+const branchOf = (slugged, key, at = '20261102T100000Z') => `${PREFIX}${slugged}-${createHash('sha256').update(key).digest('hex').slice(0, 8)}-${at}`;
 const REPO = 'example/gitops';
 
 const deployment = name => `# ${name}, an example workload
@@ -344,6 +347,7 @@ test('the documents of a folder that are one kind and name, with the values that
   const { github, fixes } = setup({
     files: {
       'apps/podinfo/two.yaml': two,
+      'apps/podinfo/values-prod.yaml': deployment('valued'),
       'apps/podinfo/broken.yaml': 'kind: [Deployment\n',
       'apps/podinfo/warned.yaml': 'kind: !example Deployment\n',
       'apps/podinfo/alias.yaml': 'kind: *lost\n',
@@ -379,9 +383,20 @@ test('the documents of a folder that are one kind and name, with the values that
     skipped,
     complete: true,
   });
-  // Two documents of one file that share kind and name are both found, each with its place.
+  // Two documents of one file that share kind and name are both found, each
+  // with its place. A raise tells documents apart by kind and name alone, so
+  // neither is offered, and fixes_raise refuses them as find said.
   const twins = await fixes.find({ folder: 'podinfo', kind: 'Deployment', name: 'twin' });
-  assert.deepEqual(twins.found.map(d => [d.path, d.index, d.namespace, d.knobs.length]), [['podinfo/two.yaml', 1, 'demo', 7], ['podinfo/two.yaml', 2, 'other', 7]]);
+  const twice = 'the file holds 2 documents that are Deployment twin, and a raise tells them apart by kind and name alone';
+  assert.deepEqual(twins.found.map(d => [d.path, d.index, d.namespace, d.knobs.length, d.knobs.every(k => k.upTo === null), d.held]), [
+    ['podinfo/two.yaml', 1, 'demo', 7, true, twice],
+    ['podinfo/two.yaml', 2, 'other', 7, true, twice],
+  ]);
+  await refused(fixes.raise({ ...WORDS, changes: [change({ path: 'podinfo/two.yaml', name: 'twin' })] }), 400, /2 documents in the file are Deployment twin/);
+  // A file the judge does not rule on: listed, and not offered either.
+  const valued = await fixes.find({ folder: 'podinfo', kind: 'Deployment', name: 'valued' });
+  assert.deepEqual(valued.found.map(d => [d.path, d.knobs.every(k => k.upTo === null), d.held]), [['podinfo/values-prod.yaml', true, 'it is a Helm values file, where a path means what the chart makes of it']]);
+  await refused(fixes.raise({ ...WORDS, changes: [change({ path: 'podinfo/values-prod.yaml', name: 'valued' })] }), 400, /it is a Helm values file/);
   // In a sub-folder, and a kind with deadlines of its own.
   const cron = await fixes.find({ folder: 'podinfo', kind: 'CronJob', name: 'cleanup' });
   assert.deepEqual(cron.found.map(d => d.path), ['podinfo/jobs/cleanup.yaml']);
@@ -449,8 +464,8 @@ test('a raise: one value goes up, in a commit and a pull request of its own', as
   assert.deepEqual(fix, {
     number: 41,
     url: 'https://github.com/example/gitops/pull/41',
-    branch: 'aemtli-fix/podinfo-oom-20261102T100000Z',
-    sha: github.branches.get('aemtli-fix/podinfo-oom-20261102T100000Z'),
+    branch: branchOf('podinfo-oom', 'podinfo/oom'),
+    sha: github.branches.get(branchOf('podinfo-oom', 'podinfo/oom')),
     verdict: { harmless: true, free: true, changes: [{ path: FILE, at: LIMIT, from: '64Mi', to: '128Mi' }], reasons: [] },
   });
   // One commit on what main was, and in it that one file with that one value.
@@ -493,7 +508,7 @@ ${mark('podinfo/oom')}`);
 
 ämtli proposes this for a problem it found in the cluster. What the
 problem is, and why this should help, is in the pull request of the
-branch aemtli-fix/podinfo-oom-20261102T100000Z.
+branch ${branchOf('podinfo-oom', 'podinfo/oom')}.
 
 podinfo/deployment.yaml: spec.template.spec.containers[0].resources.limits.memory 64Mi -> 128Mi`);
 });
@@ -620,8 +635,8 @@ test('a fix as whole files: one commit, one pull request, and a person merges it
   assert.deepEqual(fix, {
     number: 41,
     url: 'https://github.com/example/gitops/pull/41',
-    branch: 'aemtli-fix/podinfo-replicas-20261102T100000Z',
-    sha: github.branches.get('aemtli-fix/podinfo-replicas-20261102T100000Z'),
+    branch: branchOf('podinfo-replicas', 'podinfo/replicas'),
+    sha: github.branches.get(branchOf('podinfo-replicas', 'podinfo/replicas')),
     verdict: {
       harmless: false,
       free: false,
@@ -664,7 +679,7 @@ ${mark('podinfo/replicas')}`);
 
 ämtli proposes this for a problem it found in the cluster. What the
 problem is, and why this should help, is in the pull request of the
-branch aemtli-fix/podinfo-replicas-20261102T100000Z.
+branch ${branchOf('podinfo-replicas', 'podinfo/replicas')}.
 
 podinfo/deployment.yaml`);
   // Green checks do not make it one ämtli merges.
@@ -757,27 +772,27 @@ test('one fix at a time for a problem', async () => {
   await refused(proposeOne(fixes, { key: '  podinfo/oom  ' }), 409, twin);
   assert.deepEqual(writes(github, from), []);
   // Another problem is another fix, and a key is compared to the letter. Its
-  // branch is named from the key in small letters, so only the time tells
-  // the two branches apart.
+  // branch is named from the key in small letters, and the hash of the key
+  // tells the two branches apart.
   later(1);
   const capital = await proposeOne(fixes, { key: 'podinfo/OOM' });
   assert.equal(capital.number, 42);
-  assert.equal(capital.branch, 'aemtli-fix/podinfo-oom-20261102T110000Z');
+  assert.equal(capital.branch, branchOf('podinfo-oom', 'podinfo/OOM', '20261102T110000Z'));
   // Once the first is closed, the problem may be fixed again.
   github.pull(first.number).state = 'closed';
   later(1);
   assert.equal((await raiseOne(fixes, { changes: [change({ to: '100Mi' })] })).number, 43);
 });
 
-test('two fixes whose branches would share a name: the second is not opened', async () => {
+test('two keys of the same letters, in the same second: each fix gets a branch of its own', async () => {
   const { github, fixes } = setup();
-  await raiseOne(fixes);
-  const from = github.seen.length;
+  const first = await raiseOne(fixes);
   // Another key, the same letters, the same second.
-  await refused(proposeOne(fixes, { key: 'Podinfo OOM' }), 422, /GitHub answered 422: Reference already exists/);
-  assert.deepEqual(writes(github, from), ['POST /git/blobs', 'POST /git/trees', 'POST /git/commits', 'POST /git/refs']);
-  assert.equal(github.pulls.length, 1);
-  assert.deepEqual([...github.branches.keys()], ['main', 'aemtli-fix/podinfo-oom-20261102T100000Z']);
+  const second = await proposeOne(fixes, { key: 'Podinfo OOM' });
+  assert.equal(second.branch, branchOf('podinfo-oom', 'Podinfo OOM'));
+  assert.notEqual(second.branch, first.branch);
+  assert.equal(github.pulls.length, 2);
+  assert.deepEqual([...github.branches.keys()], ['main', first.branch, second.branch]);
 });
 
 test('the fix for a problem is found among many open pull requests', async () => {
@@ -834,21 +849,173 @@ test('with more open pull requests than can be read, no fix is opened', async ()
   assert.equal((await fixes.open()).complete, false);
 });
 
-test('a branch whose pull request cannot be opened is taken back', async () => {
+test('a branch whose pull request GitHub refused is taken back', async () => {
   const { github, fixes } = setup();
   github.fail('POST', /\/pulls$/, 422, 'Validation Failed');
   await refused(raiseOne(fixes), 422, /GitHub answered 422: Validation Failed/);
-  assert.deepEqual(writes(github), ['POST /git/blobs', 'POST /git/trees', 'POST /git/commits', 'POST /git/refs', 'POST /pulls', 'DELETE /git/refs/heads/aemtli-fix%2Fpodinfo-oom-20261102T100000Z']);
+  assert.deepEqual(writes(github), ['POST /git/blobs', 'POST /git/trees', 'POST /git/commits', 'POST /git/refs', 'POST /pulls', `DELETE /git/refs/heads/${encodeURIComponent(branchOf('podinfo-oom', 'podinfo/oom'))}`]);
   assert.deepEqual([...github.branches.keys()], ['main']);
   assert.equal(github.pulls.length, 0);
   // If the branch cannot be taken back either, the reason told is still the first.
-  github.fail('POST', /\/pulls$/, 500, 'Server Error');
+  github.fail('POST', /\/pulls$/, 403, 'Forbidden');
   github.fail('DELETE', /\/git\/refs\//, 500, 'cannot delete');
-  await refused(proposeOne(fixes), 500, /GitHub answered 500: Server Error/);
+  await refused(proposeOne(fixes), 403, /GitHub answered 403: Forbidden/);
   // Nothing is left half done when an earlier step fails.
   github.fail('POST', /\/git\/commits$/, 500, 'Server Error');
   await refused(raiseOne(fixes, { key: 'podinfo/other' }), 500, /Server Error/);
   assert.equal(github.pulls.length, 0);
+});
+
+/** A server on the fake whose calls go through `wrap(github, url, init)` first. */
+function wrapped(wrap, options = {}) {
+  const ctx = setup({ ...options, fetchImpl: (url, init = {}) => wrap(ctx.github, url, init) });
+  return ctx;
+}
+const isCall = (url, init, method, path) => (init.method ?? 'GET') === method && path.test(new URL(url).pathname);
+
+test('a pull request GitHub opened whose answer was lost on the way is found, and its branch stays', async () => {
+  let lose = 1;
+  const ctx = wrapped(async (github, url, init) => {
+    const res = await github.fetchImpl(url, init);
+    if (lose > 0 && isCall(url, init, 'POST', /\/pulls$/)) {
+      lose -= 1;
+      return new Response('{"message":"Bad Gateway"}', { status: 502 });
+    }
+    return res;
+  });
+  const { github, fixes } = ctx;
+  const fix = await raiseOne(fixes);
+  assert.equal(fix.number, 41);
+  assert.equal(fix.branch, branchOf('podinfo-oom', 'podinfo/oom'));
+  assert.equal(fix.sha, github.branches.get(fix.branch));
+  assert.equal(github.pull(41).state, 'open');
+  assert.ok(github.calls().includes(`GET /pulls?state=open&head=${encodeURIComponent(`example:${fix.branch}`)}`));
+  assert.ok(!writes(github).some(call => call.startsWith('DELETE')));
+});
+
+test('when GitHub said nothing for certain, the branch of a pull request that may be there stays', async () => {
+  let drop = 0;
+  let blind = 0;
+  const ctx = wrapped(async (github, url, init) => {
+    if (blind > 0 && isCall(url, init, 'GET', /\/pulls$/) && new URL(url).searchParams.has('head')) {
+      blind -= 1;
+      throw new TypeError('fetch failed');
+    }
+    if (drop > 0 && isCall(url, init, 'POST', /\/pulls$/)) {
+      drop -= 1;
+      throw new TypeError('fetch failed');
+    }
+    return github.fetchImpl(url, init);
+  });
+  const { github, fixes } = ctx;
+  // A gateway in between gave up, and no open pull request has that head.
+  github.fail('POST', /\/pulls$/, 504, 'Gateway Timeout');
+  await refused(raiseOne(fixes), 504, /GitHub answered 504: Gateway Timeout/);
+  assert.ok(github.branches.has(branchOf('podinfo-oom', 'podinfo/oom')));
+  // GitHub asked to slow down, or a connection that dropped before any answer.
+  github.fail('POST', /\/pulls$/, 429, 'Too Many Requests');
+  await refused(proposeOne(fixes), 429, /Too Many Requests/);
+  assert.ok(github.branches.has(branchOf('podinfo-replicas', 'podinfo/replicas')));
+  github.fail('POST', /\/pulls$/, 408, 'Request Timeout');
+  await refused(raiseOne(fixes, { key: 'podinfo/late' }), 408, /Request Timeout/);
+  assert.ok(github.branches.has(branchOf('podinfo-late', 'podinfo/late')));
+  drop = 1;
+  blind = 1;
+  await assert.rejects(raiseOne(fixes, { key: 'podinfo/third' }), /fetch failed/);
+  assert.ok(github.branches.has(branchOf('podinfo-third', 'podinfo/third')));
+  assert.equal(github.pulls.length, 0);
+  assert.ok(!writes(github).some(call => call.startsWith('DELETE')));
+});
+
+test('a pull request is taken up only when it is the one on the new branch', async () => {
+  // A GitHub that ignored the head it was asked for would list every open pull request.
+  let drop = 0;
+  const ctx = wrapped(async (github, url, init) => {
+    const asked = new URL(url);
+    if (drop > 0 && isCall(url, init, 'POST', /\/pulls$/)) {
+      drop -= 1;
+      throw new TypeError('fetch failed');
+    }
+    if (isCall(url, init, 'GET', /\/pulls$/) && asked.searchParams.has('head')) {
+      asked.searchParams.delete('head');
+      return github.fetchImpl(asked.toString(), init);
+    }
+    return github.fetchImpl(url, init);
+  }, { maxOpen: 9 });
+  const { github, fixes } = ctx;
+  const other = await proposeOne(fixes);
+  drop = 1;
+  await assert.rejects(raiseOne(fixes), /fetch failed/);
+  assert.equal(github.pulls.length, 1);
+  assert.equal(github.pull(other.number).state, 'open');
+  assert.ok(github.branches.has(branchOf('podinfo-oom', 'podinfo/oom')));
+});
+
+test('writes asked for at once are taken one after the other, so the counts hold', async () => {
+  // Room for one open fix: of two raises asked for together, one is opened.
+  const { github, fixes } = setup({ maxOpen: 1 });
+  const media = () => fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
+  const both = await Promise.allSettled([raiseOne(fixes), media()]);
+  assert.deepEqual(both.map(one => one.status), ['fulfilled', 'rejected']);
+  assert.equal(both[1].reason.status, 409);
+  assert.match(both[1].reason.message, /FIXES_MAX_OPEN is 1/);
+  assert.equal(github.pulls.length, 1);
+  // A write that was refused does not hold up the next.
+  github.pull(both[0].value.number).state = 'closed';
+  assert.equal((await media()).number, 42);
+
+  // Two for one problem at once: the second finds the first.
+  const twins = setup({ maxOpen: 9 });
+  const pair = await Promise.allSettled([raiseOne(twins.fixes), raiseOne(twins.fixes)]);
+  assert.deepEqual(pair.map(one => one.status), ['fulfilled', 'rejected']);
+  assert.match(pair[1].reason.message, /is already open for this problem/);
+  assert.equal(twins.github.pulls.length, 1);
+
+  // One merge left for the day: of two asked for together, one is merged.
+  const day = setup({ maxPerDay: 1, maxOpen: 9 });
+  const a = await raiseOne(day.fixes);
+  const b = await day.fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
+  day.github.check(a.sha);
+  day.github.check(b.sha);
+  const merges = await Promise.all([day.fixes.merge({ number: a.number, sha: a.sha }), day.fixes.merge({ number: b.number, sha: b.sha })]);
+  assert.deepEqual(merges.map(m => (m.merged ? 'merged' : m.why)), ['merged', 'limit']);
+  assert.equal(day.github.text('apps/media/deployment.yaml'), deployment('media'));
+});
+
+test('a merge this server made counts before GitHub lists it', async () => {
+  // GitHub's list of closed pull requests can trail a merge by a moment.
+  const ctx = wrapped(async (github, url, init) => {
+    if (isCall(url, init, 'GET', /\/pulls$/) && new URL(url).searchParams.get('state') === 'closed') return new Response('[]', { status: 200 });
+    return github.fetchImpl(url, init);
+  }, { maxPerDay: 1, maxOpen: 9 });
+  const { github, fixes, later } = ctx;
+  const first = await raiseOne(fixes);
+  github.check(first.sha);
+  assert.equal((await fixes.merge({ number: first.number, sha: first.sha })).merged, true);
+  const next = await fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
+  github.check(next.sha);
+  notMerged(await fixes.merge({ number: next.number, sha: next.sha }), 'limit', new RegExp(`^1 fix was merged in the last 24 hours \\(#${first.number}\\), and FIXES_MAX_PER_DAY is 1\\.$`));
+  // A day later it is out of the count.
+  later(24.1);
+  assert.equal((await fixes.merge({ number: next.number, sha: next.sha })).merged, true);
+});
+
+test('a pull request pointed at another branch while it was judged is not merged', async () => {
+  let looks = 0;
+  const ctx = wrapped(async (github, url, init) => {
+    const res = await github.fetchImpl(url, init);
+    // Someone with write access points it at another branch after the first look.
+    if (isCall(url, init, 'GET', /\/pulls\/41$/) && ++looks === 1) github.pull(41).base = 'release';
+    return res;
+  });
+  const { github, fixes, main } = ctx;
+  github.branches.set('release', main);
+  const fix = await raiseOne(fixes);
+  github.check(fix.sha);
+  notMerged(await fixes.merge({ number: fix.number, sha: fix.sha }), 'moved', /^#41 changed while it was being judged\.$/);
+  assert.equal(github.branches.get('release'), main);
+  assert.equal(github.branches.get('main'), main);
+  assert.equal(github.pull(41).state, 'open');
 });
 
 test('the open fixes: only pull requests on a fix branch of this repository', async () => {
@@ -924,14 +1091,14 @@ ${mark('podinfo/@key #1')}`);
   // The line the server wrote is the one that counts, whatever the words planted.
   assert.deepEqual((await fixes.open()).fixes.map(f => [f.key, f.revertOf]), [['podinfo/@key #1', null]]);
   // The branch is named from the key, in letters, digits and dashes.
-  assert.equal(fix.branch, 'aemtli-fix/podinfo-key-1-20261102T100000Z');
+  assert.equal(fix.branch, branchOf('podinfo-key-1', 'podinfo/@key #1'));
   // The commit says nothing of the caller's: GitHub acts on what a commit says.
   const message = github.commit(fix.sha).message;
   assert.equal(message, `Fix podinfo/deployment.yaml
 
 ämtli proposes this for a problem it found in the cluster. What the
 problem is, and why this should help, is in the pull request of the
-branch aemtli-fix/podinfo-key-1-20261102T100000Z.
+branch ${branchOf('podinfo-key-1', 'podinfo/@key #1')}.
 
 podinfo/deployment.yaml`);
 });
@@ -965,16 +1132,16 @@ test('long words are cut, and a key becomes a branch name whatever it holds', as
   assert.equal(problem.text, `${'p'.repeat(299)}ä`, 'a problem is at most 300 characters');
   assert.equal(why.text.replace(/\n/g, ' '), 'w '.repeat(1000).trim(), 'a reason is at most 2000 characters, and does not end in a space');
   assert.ok(why.text.split('\n').every(line => line.length <= 100));
-  assert.equal(long.branch, `aemtli-fix/${'k'.repeat(40)}-20261102T100000Z`);
+  assert.equal(long.branch, branchOf('k'.repeat(40), 'k'.repeat(200)));
   // A cut never goes through the middle of a character.
   const faces = await proposeOne(fixes, { key: 'faces', problem: '😀'.repeat(200) });
   assert.equal(github.pull(faces.number).title, `Fix: ${'😀'.repeat(115)}`);
   assert.ok(github.pull(faces.number).title.isWellFormed());
   // Keys that share no letter with a branch name, and one that is only dashes.
-  assert.equal((await proposeOne(fixes, { key: '../../etc' })).branch, 'aemtli-fix/etc-20261102T100000Z');
-  assert.equal((await proposeOne(fixes, { key: '*** !!!' })).branch, 'aemtli-fix/fix-20261102T100000Z');
-  assert.equal((await proposeOne(fixes, { key: 'Pod Info: ÖOM / Killed' })).branch, 'aemtli-fix/pod-info-om-killed-20261102T100000Z');
-  assert.equal((await proposeOne(fixes, { key: `${'a'.repeat(39)}--b` })).branch, `aemtli-fix/${'a'.repeat(39)}-20261102T100000Z`);
+  assert.equal((await proposeOne(fixes, { key: '../../etc' })).branch, branchOf('etc', '../../etc'));
+  assert.equal((await proposeOne(fixes, { key: '*** !!!' })).branch, branchOf('fix', '*** !!!'));
+  assert.equal((await proposeOne(fixes, { key: 'Pod Info: ÖOM / Killed' })).branch, branchOf('pod-info-om-killed', 'Pod Info: ÖOM / Killed'));
+  assert.equal((await proposeOne(fixes, { key: `${'a'.repeat(39)}--b` })).branch, branchOf('a'.repeat(39), `${'a'.repeat(39)}--b`));
   // What comes back from GitHub is the key as it was given.
   assert.deepEqual((await fixes.open()).fixes.map(f => f.key).sort(), ['*** !!!', '../../etc', 'Pod Info: ÖOM / Killed', `${'a'.repeat(39)}--b`, 'faces', 'k'.repeat(200)].sort());
 });
@@ -1029,7 +1196,7 @@ test('a raise whose checks are green is merged by rebase, and its branch is take
   assert.equal(github.text('apps/podinfo/deployment.yaml'), RAISED);
   assert.deepEqual(github.changedBetween(main, merged.sha), ['apps/podinfo/deployment.yaml']);
   assert.equal(github.branches.has(fix.branch), false);
-  assert.deepEqual(writes(github, from), [`PUT /pulls/${fix.number}/merge`, 'DELETE /git/refs/heads/aemtli-fix%2Fpodinfo-oom-20261102T100000Z']);
+  assert.deepEqual(writes(github, from), [`PUT /pulls/${fix.number}/merge`, `DELETE /git/refs/heads/${encodeURIComponent(branchOf('podinfo-oom', 'podinfo/oom'))}`]);
   assert.deepEqual(github.seen.find(call => call.method === 'PUT').body, { sha: fix.sha, merge_method: 'rebase' });
   assert.equal(github.pull(fix.number).state, 'closed');
   assert.deepEqual(ctx.pauses, [], 'a pull request GitHub calls clean is not waited for');
@@ -1157,16 +1324,16 @@ test('pending: checks that were not all read are not called green', async () => 
   const fix = await raiseOne(fixes);
   for (let i = 0; i < 500; i += 1) github.check(fix.sha, { name: `check-${i}` });
   notMerged(await fixes.merge({ number: fix.number, sha: fix.sha }), 'pending', new RegExp(`^more checks reported on ${fix.sha} than can be read here\\.$`));
-  // The same for commit statuses, which come as one page.
+  // The same for commit statuses, which come a page at a time as well.
   const other = await fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
   github.check(other.sha);
-  for (let i = 0; i < 101; i += 1) github.status(other.sha, { context: `status-${i}` });
+  for (let i = 0; i < 501; i += 1) github.status(other.sha, { context: `status-${i}` });
   notMerged(await fixes.merge({ number: other.number, sha: other.sha }), 'pending', /more checks reported on .* than can be read here\.$/);
   untouched(ctx);
-  // With every one of 499 checks and 100 statuses read, it is merged.
+  // With every one of 499 checks and 250 statuses read, it is merged.
   const third = await fixes.raise({ ...WORDS, key: 'podinfo/slow', changes: [change({ at: `${APP}.livenessProbe.timeoutSeconds`, to: '2' })] });
   for (let i = 0; i < 499; i += 1) github.check(third.sha, { name: `check-${i}` });
-  for (let i = 0; i < 100; i += 1) github.status(third.sha, { context: `status-${i}` });
+  for (let i = 0; i < 250; i += 1) github.status(third.sha, { context: `status-${i}` });
   assert.equal((await fixes.merge({ number: third.number, sha: third.sha })).merged, true);
 });
 
@@ -1299,7 +1466,7 @@ test('not-free-folder: a change outside the folders where ämtli merges on its o
   // Harmless by the judge, in a folder where a fix may only be proposed.
   const held = await fixes.propose({ ...WORDS, key: 'backup/slow', files: [{ path: 'backup/cronjob.yaml', text: CRON.replace('memory: 256Mi', 'memory: 512Mi') }] });
   github.check(held.sha);
-  notMerged(await fixes.merge({ number: held.number, sha: held.sha }), 'not-free-folder', /^#41 changes apps\/backup\/cronjob\.yaml, and ämtli merges on its own only under apps in media, podinfo\.$/);
+  notMerged(await fixes.merge({ number: held.number, sha: held.sha }), 'not-free-folder', /^#41 changes apps\/backup\/cronjob\.yaml, and ämtli merges on its own only manifests under apps in media, podinfo, named in plain names and ending in \.yaml or \.yml\.$/);
 
   const outside = [
     // Said before the judge is asked: a change that is not harmless, where no fix is free.
@@ -1317,16 +1484,22 @@ test('not-free-folder: a change outside the folders where ämtli merges on its o
     // As many letters as "apps" before the folder's name, and not the manifests folder.
     { 'data/podinfo/deployment.yaml': RAISED },
     { 'appz/podinfo/deployment.yaml': RAISED },
+    // In a free folder, but not a path the tools would take: hidden behind a
+    // dot, or no manifest at all.
+    { 'apps/podinfo/.hidden/deployment.yaml': RAISED },
+    { 'apps/podinfo/.deployment.yaml': RAISED },
+    { 'apps/podinfo/notes.txt': 'now a note\n' },
+    { 'apps/podinfo/deployment.yaml.bak': RAISED },
   ];
   for (const [i, changes] of outside.entries()) {
     const fix = handFix(github, changes, { head: `${PREFIX}outside-${i}` });
-    notMerged(await fixes.merge(fix), 'not-free-folder', /and ämtli merges on its own only under apps in media, podinfo\.$/);
+    notMerged(await fixes.merge(fix), 'not-free-folder', /and ämtli merges on its own only manifests under apps in media, podinfo, named in plain names and ending in \.yaml or \.yml\.$/);
   }
   untouched(ctx);
 
   const nowhere = setup({ freeFolders: '' });
   const fix = handFix(nowhere.github, { 'apps/podinfo/deployment.yaml': RAISED });
-  notMerged(await nowhere.fixes.merge(fix), 'not-free-folder', /only under apps in no folder at all\.$/);
+  notMerged(await nowhere.fixes.merge(fix), 'not-free-folder', /only manifests under apps in no folder at all, named in plain names/);
   untouched(nowhere);
 });
 
@@ -1344,7 +1517,6 @@ test('not-harmless: what is merged is decided by the change in git, and by nothi
     [{ 'apps/podinfo/deployment.yaml': RAISED.replace('requests:\n              memory: 48Mi', 'requests:\n              memory: 200Mi') }, /200Mi is more than twice 48Mi/],
     [{ 'apps/podinfo/kustomization.yaml': 'resources:\n  - deployment.yaml\n  - service.yaml\n  - extra.yaml\n' }, /^podinfo\/kustomization\.yaml: it is a kustomization, which says what is deployed at all\.$/],
     [{ 'apps/podinfo/service.yaml': SERVICE.replace('9898', '9899') }, /a Service of this group is not a workload ämtli changes on its own/],
-    [{ 'apps/podinfo/notes.txt': 'now a note\n' }, /^podinfo\/notes\.txt: it is not a YAML file\.$/],
     [{ 'apps/podinfo/deployment.yaml': 'spec: [\n' }, /it does not parse: Flow sequence/],
     // More than a file rewritten.
     [{ 'apps/podinfo/deployment.yaml': RAISED, 'apps/podinfo/extra.yaml': deployment('extra') }, /^it adds apps\/podinfo\/extra\.yaml, and a fix only rewrites plain files that are there\.$/],
@@ -1537,12 +1709,13 @@ test('limit: so many fixes a day and no more, and one a day for a problem', asyn
     github.merge(github.pull(fix.number));
     return fix;
   };
-  // What does not count: a fix taken back, one that was closed, a pull request that is no fix.
-  mergedFix('revert', { revert: 1 });
+  // What does not count: a fix that was closed, a pull request that is no fix.
   github.pull(handFix(github, { 'README.md': '# closed\n' }, { head: `${PREFIX}closed` }).number).state = 'closed';
   github.write('feature/x', { 'README.md': '# more\n' });
   github.merge(github.open({ head: 'feature/x', body: mark('podinfo/oom') }));
-  const first = mergedFix(1);
+  // A fix that took another back counts like any other: what a pull request
+  // says it is stands in its text, and text can be edited.
+  const first = mergedFix('revert', { revert: 1 });
   const second = mergedFix(2);
 
   const fix = await raiseOne(fixes);
@@ -1721,7 +1894,7 @@ what it was before it.`);
   assert.equal(github.branches.has(back.branch), false);
 });
 
-test('taking a fix back is never held up by a count, and is not counted', async () => {
+test('taking a fix back is never held up by a count, and counts for the fixes after it', async () => {
   const ctx = setup({ maxPerDay: 1, maxOpen: 1 });
   const { github, fixes } = ctx;
   const fix = await raiseOne(fixes);
@@ -1735,11 +1908,11 @@ test('taking a fix back is never held up by a count, and is not counted', async 
   // The one fix of the day is merged already, and for this very problem.
   assert.equal((await fixes.merge({ number: back.number, sha: back.sha })).merged, true);
   assert.equal(github.text('apps/podinfo/deployment.yaml'), DEPLOY);
-  // The day's count is still one, not two: the next fix is held up by the first, not by the revert.
+  // The day's count is two now: the fix and its undoing.
   github.pull(open.number).state = 'closed';
   const next = await fixes.raise({ ...WORDS, key: 'media/oom', changes: [change({ path: 'media/deployment.yaml', name: 'media' })] });
   github.check(next.sha);
-  notMerged(await fixes.merge({ number: next.number, sha: next.sha }), 'limit', new RegExp(`^1 fix was merged in the last 24 hours \\(#${fix.number}\\), and FIXES_MAX_PER_DAY is 1\\.$`));
+  notMerged(await fixes.merge({ number: next.number, sha: next.sha }), 'limit', new RegExp(`^2 fixes were merged in the last 24 hours \\(#${back.number}, #${fix.number}\\), and FIXES_MAX_PER_DAY is 1\\.$`));
 });
 
 test('a fix of several files is taken back whole', async () => {
@@ -2059,7 +2232,8 @@ test('left to its own clock, the server waits two seconds before it asks GitHub 
   assert.equal(answer, null);
   t.mock.timers.tick(2000);
   await settled();
-  assert.equal(asked(), 3);
+  // The third answer is clean; the fourth look is the last one before the merge.
+  assert.equal(asked(), 4);
   await merging;
   assert.equal(answer.merged, true);
 });
@@ -2108,13 +2282,23 @@ test('over stdio: a call that works, and a refusal the caller can read', async (
   ]);
 });
 
-/** Runs `aemtli mcp-fixes` as a gateway would, sends it requests, and resolves with its answers once all are in. */
-function command(env, requests) {
+/**
+ * Runs `aemtli mcp-fixes` as a gateway would, sends it requests, and resolves
+ * with its answers once all are in. An answer that does not come would keep
+ * the child waiting for more, and the test with it: after `deadline` the child
+ * is stopped, and the requests that got no answer are named.
+ */
+function command(env, requests, { deadline = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [BIN, 'mcp-fixes'], { env: { PATH: process.env.PATH, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = [];
     let out = '';
     let err = '';
+    const timer = setTimeout(() => {
+      const missing = requests.map((request, i) => [request, i]).filter(([request]) => !answers.some(answer => answer.id === request.id)).map(([request, i]) => `request ${i + 1} (${request.method})`);
+      child.kill();
+      reject(new Error(`no answer to ${missing.join(', ')} within ${deadline} ms; the server said: ${err.slice(0, 500)}`));
+    }, deadline);
     child.stdout.on('data', chunk => {
       out += chunk;
       const lines = out.split('\n');
@@ -2124,11 +2308,28 @@ function command(env, requests) {
     });
     child.stderr.on('data', chunk => { err += chunk; });
     child.on('error', reject);
-    child.on('close', code => resolve({ code, answers, err }));
+    child.on('close', code => {
+      clearTimeout(timer);
+      resolve({ code, answers, err });
+    });
     for (const request of requests) child.stdin.write(`${JSON.stringify(request)}\n`);
     if (!requests.length) child.stdin.end();
   });
 }
+
+test('the command helper stops a server whose answer does not come, and names what is missing', { timeout: 15_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aemtli-fixes-'));
+  try {
+    writeFileSync(join(dir, 'token'), 'ghs-from-a-file\n');
+    const env = { FIXES_REPO: REPO, FIXES_PATH: 'apps', FIXES_TOKEN_FILE: join(dir, 'token'), GITHUB_API: 'http://127.0.0.1:9' };
+    // A notification gets no answer, so as a request it is one that never
+    // comes. The ping is answered unless the child is slow to start.
+    await assert.rejects(command(env, [{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', method: 'notifications/initialized' }], { deadline: 3000 }),
+      /^Error: no answer to (?:request 1 \(ping\), )?request 2 \(notifications\/initialized\) within 3000 ms/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('the command: aemtli mcp-fixes serves the tools from its settings, with a token from a file', async () => {
   const github = fakeGitHub({ repo: REPO, files: FILES });

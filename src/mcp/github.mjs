@@ -137,10 +137,19 @@ export async function readPages(call, where, pick = page => page) {
  */
 export async function readChecks(call, base, sha) {
   const runs = await readPages(call, `${base}/commits/${sha}/check-runs`, p => p?.check_runs);
-  const combined = await call('GET', `${base}/commits/${sha}/status?per_page=${PER_PAGE}`);
-  const statuses = combined?.statuses ?? [];
+  // The combined status lists its statuses a page at a time, and says how
+  // many there are.
+  const statuses = [];
+  let total = 0;
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const combined = await call('GET', `${base}/commits/${sha}/status?per_page=${PER_PAGE}&page=${page}`);
+    const some = combined?.statuses ?? [];
+    statuses.push(...some);
+    total = combined?.total_count ?? statuses.length;
+    if (some.length < PER_PAGE || statuses.length >= total) break;
+  }
   // A check that was not read cannot be called green.
-  const complete = runs.complete && (combined?.total_count ?? statuses.length) <= statuses.length;
+  const complete = runs.complete && total <= statuses.length;
   return { ...judgeChecks(runs.items, statuses), complete };
 }
 
