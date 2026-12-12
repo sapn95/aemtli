@@ -409,6 +409,9 @@ async function mcpCluster() {
       logNamespaces: namespaces(env.CLUSTER_LOG_NAMESPACES),
       healNamespaces: namespaces(env.CLUSTER_HEAL_NAMESPACES),
       rerunNamespaces: namespaces(env.CLUSTER_RERUN_NAMESPACES),
+      // Optional: a log store to search. Without it the tool is not listed.
+      logsUrl: env.CLUSTER_LOGS_URL || undefined,
+      logsNamespaceField: env.CLUSTER_LOGS_NAMESPACE_FIELD || undefined,
     })),
   });
 }
