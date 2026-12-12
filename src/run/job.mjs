@@ -119,6 +119,9 @@ function anthropicFrom(env) {
 const MAX_LOG = 8 * 1024 * 1024;
 const LOG_ROOM = 64 * 1024;
 
+// What a run that was told to stop resolves with, in place of the job's result.
+const STOPPED = Symbol('stopped');
+
 // Errors that mean the connection was never made, so a push is safe to try again.
 const CONNECT = new Set(['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
 
@@ -143,6 +146,9 @@ export async function runJob({
   // The pod's own log (log.mjs): what the runner did, in names and numbers.
   // What a job writes with ctx.log stays in run.log, with the run.
   podLog = () => {},
+  // Aborts when the pod is told to stop: the run is recorded as cancelled
+  // instead of left at "running" for the next run to close.
+  signal,
 }) {
   if (!RECIPE_NAME.test(name)) throw new Error(`not a job name: ${name}`);
   const file = join(recipesDir, `${name}.mjs`);
@@ -432,8 +438,19 @@ export async function runJob({
   try {
     const job = await import(pathToFileURL(file).href);
     if (typeof job.default !== 'function') throw new Error(`${name}.mjs has no default export to run`);
-    const out = await job.default(ctx);
-    markdown = typeof out === 'string' ? out : String(out?.markdown ?? '');
+    // A job cannot be interrupted, only left: whatever it still awaits ends
+    // with the process, and what it saved with ctx.saveState() stands.
+    const stopped = new Promise(resolve => {
+      if (signal?.aborted) resolve(STOPPED);
+      else signal?.addEventListener('abort', () => resolve(STOPPED), { once: true });
+    });
+    const out = await Promise.race([job.default(ctx), stopped]);
+    if (out === STOPPED) {
+      status = 'cancelled';
+      error = 'stopped before it finished';
+      log('stopped before it finished: the pod was told to end', { last: true });
+      say('stopped before it finished', { level: 'warn' });
+    } else markdown = typeof out === 'string' ? out : String(out?.markdown ?? '');
   } catch (err) {
     status = 'failed';
     error = err.message;

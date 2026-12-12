@@ -22,6 +22,7 @@ import { parseGateways, createGatewayClient, createNotifier, createPush } from '
 import { createWebPush, loadVapidKey } from '../src/web/webpush.mjs';
 import { createNotify, startNotifyServer } from '../src/web/notify.mjs';
 import { createLogger, logFormat, gatewayName } from '../src/log.mjs';
+import { exitCodeFor, exitCodeForError } from '../src/run/exit.mjs';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const env = process.env;
@@ -56,6 +57,16 @@ for (const event of ['uncaughtException', 'unhandledRejection']) {
 
 /** The run statuses that are not a failure of the run itself. */
 const DONE = new Set(['succeeded', 'degraded']);
+
+/**
+ * Ends a run that threw instead of resolving with a record: with 2 when
+ * nothing ran (a missing recipe file, a bad name), with 75 when the run could
+ * not be written down, which a second pod may well manage (src/run/exit.mjs).
+ */
+function unrecorded(err) {
+  log(err.message, { level: 'error', ...(err.code ? { code: err.code } : {}) });
+  process.exit(exitCodeForError(err));
+}
 
 /**
  * How a run ended, as the fields of its last log line. Why it failed is on
@@ -123,15 +134,15 @@ async function run(args) {
     podLog: log,
     });
   } catch (err) {
-    // A missing recipe file or a bad name: nothing ran, so nothing is recorded.
-    stop(err.message);
+    unrecorded(err);
   }
   log(`${record.recipe} ${record.id}: ${record.status}`, { ...ended(record), exitCode: record.exitCode });
   // "degraded" is a run that did its work and said what it could not do: the
   // report carries that and the status word on the page is amber. A failing
-  // pod would claim the run never happened, and with backoffLimit 0 the
-  // CronJob would stand at Failed whenever one feed was down.
-  process.exit(DONE.has(record.status) ? 0 : 1);
+  // pod would claim the run never happened, and the CronJob would stand at
+  // Failed whenever one feed was down. A run that failed ends with a code of
+  // its own, so its Job knows not to try it again (src/run/exit.mjs).
+  process.exit(exitCodeFor(record));
 }
 
 /** `aemtli web`: the UI. */
@@ -289,6 +300,10 @@ async function job(args) {
     const at = p.indexOf('=');
     return at < 0 ? [p, ''] : [p.slice(0, at), p.slice(at + 1)];
   }));
+  // A pod being drained, evicted or past its deadline gets SIGTERM: the run
+  // is recorded as stopped, and the exit code says the cluster ended it.
+  const controller = new AbortController();
+  process.on('SIGTERM', () => controller.abort());
   const record = await runJob({
     name: positionals[0],
     recipesDir: env.RECIPES_DIR ?? '/recipes',
@@ -298,15 +313,12 @@ async function job(args) {
     params,
     gateways,
     podLog: log,
-  }).catch(err => {
-    stop(err.message);
-  });
+    signal: controller.signal,
+  }).catch(unrecorded);
   log(`${record.recipe} ${record.id}: ${record.status}, ${record.tokens.total} tokens`, ended(record));
-  // "degraded" is a run that did its work and said what it could not do: the
-  // report carries that and the status word on the page is amber. A failing
-  // pod would claim the run never happened, and with backoffLimit 0 the
-  // CronJob would stand at Failed whenever one feed was down.
-  process.exit(DONE.has(record.status) ? 0 : 1);
+  // As for a recipe: 0 for a run that did its work, also with holes in it,
+  // and a code of its own for one that failed (src/run/exit.mjs).
+  process.exit(exitCodeFor(record));
 }
 
 /** `aemtli mcp-gateway`: one MCP server, its credentials, and the approval gate. */
