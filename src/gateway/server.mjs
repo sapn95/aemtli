@@ -126,22 +126,28 @@ export function createGateway({ command, env = process.env, policy, approvals, a
   }
 
   // A session is made once there is room for its process: past maxSessions
-  // the oldest one is closed first, and waited for. Room is looked for and
-  // taken in one step, with nothing awaited in between, so sessions asked
-  // for at once never pass the number together.
-  async function openSession() {
-    while (sessions.size + ending.size >= maxSessions) {
-      if (sessions.size) close([...sessions.entries()].sort((a, b) => a[1].last - b[1].last)[0][0]);
-      await Promise.race(ending.values());
-    }
-    // A gateway that was told to stop while this one waited starts no
-    // process: nobody would end it.
-    if (closed) throw new Error('the gateway is shutting down');
-    const id = randomUUID();
-    const session = { child: spawnChild(command, childOptions), last: Date.now(), calls: 1, done: null };
-    sessions.set(id, session);
-    session.child.exited.then(() => { if (sessions.get(id) === session) sessions.delete(id); });
-    return [id, session];
+  // the oldest one is closed first, and waited for. Sessions are made one at
+  // a time. Two that waited side by side would each count the other's
+  // closing session as room, and the second would close the session the
+  // first had just made.
+  let making = Promise.resolve();
+  function openSession() {
+    const turn = making.then(async () => {
+      while (sessions.size + ending.size >= maxSessions) {
+        if (sessions.size) close([...sessions.entries()].sort((a, b) => a[1].last - b[1].last)[0][0]);
+        await Promise.race(ending.values());
+      }
+      // A gateway that was told to stop while this one waited starts no
+      // process: nobody would end it.
+      if (closed) throw new Error('the gateway is shutting down');
+      const id = randomUUID();
+      const session = { child: spawnChild(command, childOptions), last: Date.now(), calls: 1, done: null };
+      sessions.set(id, session);
+      session.child.exited.then(() => { if (sessions.get(id) === session) sessions.delete(id); });
+      return [id, session];
+    });
+    making = turn.catch(() => {});
+    return turn;
   }
 
   function filterTools(tools) {

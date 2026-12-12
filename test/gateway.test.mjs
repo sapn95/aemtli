@@ -4,7 +4,6 @@ import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setImmediate } from 'node:timers';
 import { parsePolicy } from '../src/gateway/policy.mjs';
 import { createApprovals } from '../src/gateway/approvals.mjs';
 import { createServer } from 'node:http';
@@ -12,6 +11,17 @@ import { startGateway, parseAccount, createGateway } from '../src/gateway/server
 import { writeJsonAtomic } from '../src/store/runs.mjs';
 
 const FAKE = fileURLToPath(new URL('./fixtures/fake-mcp.mjs', import.meta.url));
+
+// Waits for something the gateway or its server does, not for a set time.
+// The deadline only turns a hang into a failure that says what did not
+// happen.
+async function until(happened, what, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (!happened()) {
+    if (Date.now() > end) throw new Error(`${what} did not happen within ${ms} ms`);
+    await new Promise(resolve => { setTimeout(resolve, 5); });
+  }
+}
 const TOKEN = 'admin-token-for-the-tests-0123456789';
 
 test('a policy: exact names and wildcards, deny over approve over allow, approve by default', () => {
@@ -121,8 +131,7 @@ test('GATEWAY_MAX_SESSIONS: a new session waits for the calls running in the old
     const first = await open();
     const slow = rpc('tools/call', { name: 'read_thing', arguments: { stderr: 'a slow call began', slowMs: 600 } }, first);
     // The call is in the server once the server has said so.
-    for (let i = 0; i < 500 && !lines.some(line => /a slow call began/.test(line)); i += 1) await new Promise(resolve => setImmediate(resolve));
-    assert.ok(lines.some(line => /a slow call began/.test(line)), 'the call reached the server');
+    await until(() => lines.some(line => /a slow call began/.test(line)), 'the call reaching the server');
     const order = [];
     const [answer, second] = await Promise.all([
       slow.then(res => { order.push('the call'); return res; }),
@@ -139,8 +148,7 @@ test('GATEWAY_MAX_SESSIONS: a session its client ended while a call runs still c
   withGateway(async ({ rpc, open, lines, mcpPort }) => {
     const first = await open();
     const slow = rpc('tools/call', { name: 'read_thing', arguments: { stderr: 'a call that outlives its session began', slowMs: 600 } }, first);
-    for (let i = 0; i < 500 && !lines.some(line => /a call that outlives its session began/.test(line)); i += 1) await new Promise(resolve => setImmediate(resolve));
-    assert.ok(lines.some(line => /a call that outlives its session began/.test(line)), 'the call reached the server');
+    await until(() => lines.some(line => /a call that outlives its session began/.test(line)), 'the call reaching the server');
     const ended = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, { method: 'DELETE', headers: { 'mcp-session-id': first } });
     assert.equal(ended.status, 204);
     const order = [];
@@ -163,14 +171,36 @@ test('GATEWAY_MAX_SESSIONS: sessions asked for at once are made one after the ot
     assert.equal(alive.filter(status => status === 200).length, 1, `one session is left: ${alive}`);
   }, { env: { GATEWAY_MAX_SESSIONS: '1' } }));
 
+test('GATEWAY_MAX_SESSIONS: two sessions asked for at once each take the room of one that ends, and both stay', () =>
+  withGateway(async ({ rpc, open, lines }) => {
+    const short = await open();
+    const long = await open();
+    // Both old sessions are busy, the one with the shorter call since
+    // earlier: it is the oldest, its room comes free first, and the second
+    // new session is asked for while the first still waits for it.
+    const calls = [
+      rpc('tools/call', { name: 'read_thing', arguments: { stderr: 'the short call began', slowMs: 400 } }, short),
+    ];
+    await until(() => lines.some(line => /the short call began/.test(line)), 'the short call reaching the server');
+    calls.push(rpc('tools/call', { name: 'read_thing', arguments: { stderr: 'the long call began', slowMs: 900 } }, long));
+    await until(() => lines.some(line => /the long call began/.test(line)), 'the long call reaching the server');
+    const hello = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } };
+    const opened = await Promise.all([rpc('initialize', hello), rpc('initialize', hello)]);
+    assert.deepEqual(opened.map(res => res.status), [200, 200]);
+    assert.deepEqual((await Promise.all(calls)).map(res => res.status), [200, 200]);
+    for (const { sid } of opened) assert.equal((await rpc('tools/list', {}, sid)).status, 200, 'the session is still there');
+    for (const sid of [short, long]) assert.equal((await rpc('tools/list', {}, sid)).status, 404);
+  }, { env: { GATEWAY_MAX_SESSIONS: '2' } }));
+
 test('a gateway told to stop while a session waits for room starts no process for it', async () => {
+  const lines = [];
   const gateway = createGateway({
     command: [process.execPath, FAKE],
     policy: parsePolicy('allow: [read_*]\n'),
     approvals: createApprovals({ dir: mkdtempSync(join(tmpdir(), 'aemtli-gw-')) }),
     adminToken: 'a-token-long-enough-for-the-gateway',
     maxSessions: 1,
-    log: () => {},
+    log: line => lines.push(line),
   });
   const server = createServer((req, res) => gateway.mcp(req, res).catch(err => {
     res.writeHead(500);
@@ -183,10 +213,12 @@ test('a gateway told to stop while a session waits for room starts no process fo
   try {
     const first = await post(hello(1));
     const sid = first.headers.get('mcp-session-id');
-    const slow = post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_thing', arguments: { slowMs: 400 } } }, sid);
-    // The slow call holds the one session, so the second waits for room.
+    const slow = post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_thing', arguments: { stderr: 'the slow call began', slowMs: 400 } } }, sid);
+    await until(() => lines.some(line => /the slow call began/.test(line)), 'the call reaching the server');
+    // The slow call holds the one session, so the second closes it and
+    // waits for room: the first is then no longer among the sessions.
     const second = post(hello(3));
-    await new Promise(resolve => setImmediate(resolve));
+    await until(() => gateway.sessions.size === 0, 'the first session making room');
     await gateway.close();
     assert.equal((await second).status, 500);
     await slow;
