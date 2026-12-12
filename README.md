@@ -181,18 +181,26 @@ export default async function (ctx) {
   to the model through the model proxy. The model defaults to
   `claude-haiku-5-5` and `effort` to `low`. Current models think before they
   answer, and that counts against the token limit, so the request gets 2048
-  tokens on top of `maxTokens`. Tokens are counted into the run.
+  tokens on top of `maxTokens`. Tokens are counted into the run. A proxy
+  that is not up yet is waited for, up to three minutes.
 - `ctx.mcp('<gateway>')` is an MCP client for a gateway named in
   `MCP_GATEWAYS`, with `tools()`, `call(name, args)` and `json(name, args)`.
   Approvals apply as they do for agents. A gateway that is not up yet
   (refused, or no address) is waited for, up to three minutes: gateways
-  restart with every image and install their server first.
+  restart with every image and install their server first. A call that
+  fails on the way (the connection is lost, a 502, 503 or 504, no answer in
+  time) is made again, twice at most, when the server lists the tool with
+  `readOnlyHint`. A tool that may have run is never called twice: a second
+  letter is worse than a failed run. For a call that is safe to make twice
+  (the same file to the same path), say so: `call(name, args, { repeat: true })`.
 - `ctx.notify({ title, message })` sends one push, for a run worth a look
   on a phone (see Notifications). With `NOTIFY_URL` and `NOTIFY_TOKEN_FILE`
   it goes through the web pod, which sends it on by Web Push and ntfy;
   without them, straight to ntfy with `NTFY_URL`, `NTFY_TOPIC` and
   `NTFY_TOKEN_FILE`. With neither it says so in the log and returns false,
-  and a push that does not go out never fails the run.
+  and a push that does not go out never fails the run. A web pod that is
+  not up yet is waited for, a minute and a half; a push that was sent and
+  not answered is not sent again.
 - `ctx.pdfText(bytes)` returns a PDF's text as `pdftotext -layout` lays it
   out (poppler is in the image), for lists and letters parsed in code.
 - `ctx.qr(bytes)` returns the text of the QR codes on a PDF's first eight
