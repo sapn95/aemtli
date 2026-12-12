@@ -12,7 +12,8 @@
 //
 // Anything else is a pod that died without a word: killed (137), out of
 // memory, its node gone. A Job's podFailurePolicy reads these: FailJob on 2
-// and 70, another pod for the rest, up to its backoffLimit. The numbers are
+// and 70, and on 1, with which node ends when the runner itself crashed;
+// another pod for the rest, up to its backoffLimit. The numbers are
 // sysexits.h's EX_SOFTWARE and EX_TEMPFAIL and the shell's 128 + SIGTERM,
 // and none is one node itself exits with (1 to 14).
 export const EXIT_OK = 0;

@@ -640,6 +640,7 @@ their exit code:
 | Exit code | What happened | A second pod |
 | --- | --- | --- |
 | 0 | the run succeeded, or finished degraded and said what was missing | no |
+| 1 | the runner itself crashed on an error nothing caught, which a second pod would repeat | no |
 | 2 | nothing ran: a recipe's name or a setting is wrong | no |
 | 70 | the run failed, and its record says why | no |
 | 75 | the run could not be written down: the volume is gone, full or read-only | yes |
@@ -668,8 +669,7 @@ jobTemplate:
             values: [1, 2, 70]
 ```
 
-1 is on the list for a crash of the runner itself, which a second pod would
-repeat. `activeDeadlineSeconds` still ends the Job, however many pods it had.
+`activeDeadlineSeconds` still ends the Job, however many pods it had.
 
 A run that a lost pod left at "running" is closed as failed when the next run
 of the chore starts, so the dashboard shows the run that was cut and the one
