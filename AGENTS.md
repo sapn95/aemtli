@@ -45,6 +45,10 @@ base `ref=` in homelab-gitops.
 - A tool that acts outward (sends, pays, deletes, merges) is held by its
   gateway for the owner's decision; the policy file in the deployment says
   which. A new MCP server lists its tools with `readOnlyHint` where true.
+- A log line is `log(message, fields)` (`src/log.mjs`): names, codes and
+  sizes, never a secret, a letter's text or the value of a tool's argument.
+  A new path that logs gets a case in `test/log.test.mjs`, which walks each
+  path with secrets in hand and fails if one reaches a line.
 - Tests use real servers on random ports and fakes in `test/fixtures/`, not
   mocks of internals. A new behaviour gets a test, and a mutant of the change
   should fail one (break the line on purpose, run the test, put it back).
@@ -61,6 +65,7 @@ base `ref=` in homelab-gitops.
 | `src/gateway/` | The MCP gateway: policy, held calls, the admin port for the UI |
 | `src/mcp/` | The MCP servers, each a create function and a tools list served by `stdio.mjs` |
 | `src/run/` | Recipe runs (goose) and jobs (code, `ctx.*`) |
+| `src/log.mjs`, `src/redact.mjs` | The log line every command writes, and what is blanked in it |
 | `public/` | Browser scripts, the stylesheet, the service worker |
 | `deploy/kubernetes/` | The base every install uses, and an example overlay |
 

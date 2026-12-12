@@ -27,6 +27,7 @@ import { request as httpsRequest } from 'node:https';
 import { request as httpRequest } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { runsBetween } from '../web/cron.mjs';
+import { redact } from '../redact.mjs';
 
 const SA = '/var/run/secrets/kubernetes.io/serviceaccount';
 const NAME = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
@@ -313,31 +314,10 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
   return problems;
 }
 
-// What a credential looks like in a log line. Not a guarantee, a backstop:
-// the namespace allow list is what keeps the secret stores' logs out.
-const BLANK = [
-  // Private keys, whole blocks.
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[a private key, blanked]'],
-  // Authorization and cookie headers, as text or as JSON.
-  [/(["']?(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest)?\s*)[^\s"',;]+/gi, '$1[blanked]'],
-  [/(["']?(?:set-)?cookie["']?\s*[:=]\s*["']?)[^"'\n]+/gi, '$1[blanked]'],
-  // Credentials in a URL.
-  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, '$1[blanked]@'],
-  // key=value and "key": "value" for names that hold secrets.
-  [/((?:^|[\s"',;{(&?])["']?[\w.-]*(?:token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|signature|code)["']?\s*[:=]\s*["']?)[^\s"',;&)}]+/gi, '$1[blanked]'],
-  // --token x, --password=x.
-  [/(--[\w-]*(?:token|password|secret|key)[\w-]*[=\s]+)\S+/gi, '$1[blanked]'],
-  // Tokens that say what they are by their prefix.
-  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[\w-]{20,}|sk-[A-Za-z0-9]{20,}|xox[abprs]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|cfat_[\w-]{20,}|tk_[A-Za-z0-9]{20,})\b/g, '[a token, blanked]'],
-  [/\b(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})\b/g, '[a JWT, blanked]'],
-];
-
-/** A log with what looks like a credential blanked, at most `max` characters from the end. */
-export function redact(text, max = 12_000) {
-  let out = String(text);
-  for (const [pattern, replacement] of BLANK) out = out.replace(pattern, replacement);
-  return out.slice(-max);
-}
+// What a credential looks like in a log line is in redact.mjs. Not a
+// guarantee, a backstop: the namespace allow list is what keeps the secret
+// stores' logs out.
+export { redact };
 
 /** A namespace allow list from its setting: comma-separated names. */
 export function namespaces(setting) {

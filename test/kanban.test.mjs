@@ -291,7 +291,7 @@ test('the stdio server: initialize, the tool list, a call, a failing call, and w
   assert.equal(JSON.parse(by(3).result.content[0].text).boards[0].slug, 'aemtli');
   assert.equal(by(4).result.isError, true);
   assert.match(by(4).result.content[0].text, /no column "Nirgends"/);
-  assert.match(s.logged[0], /kanban_move_card: no column/);
+  assert.equal(s.logged[0], 'kanban_move_card: failed', 'the log names the tool, not what it was called with');
   assert.equal(by(5).error.code, -32602);
   assert.equal(by(6).error.code, -32601);
   assert.deepEqual(by(7).result, {});

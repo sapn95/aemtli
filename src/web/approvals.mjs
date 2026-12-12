@@ -199,7 +199,7 @@ export function createNotifier({ client, push, stateFile, clickUrl, log = consol
         changed = true;
         if (i < perTick) log(`notified ${key}`);
       } catch (err) {
-        log(`could not notify ${key}: ${err.message}`);
+        log(`could not notify ${key}: ${err.message}`, { level: 'warn', error: err });
         if (i >= perTick) break;
       }
     }
@@ -209,7 +209,7 @@ export function createNotifier({ client, push, stateFile, clickUrl, log = consol
   return {
     tick,
     start(intervalMs = 60_000) {
-      const run = () => tick().catch(err => log(`notifier: ${err.message}`));
+      const run = () => tick().catch(err => log(`notifier: ${err.message}`, { level: 'warn', error: err }));
       run();
       const timer = setInterval(run, intervalMs);
       timer.unref();
@@ -234,7 +234,7 @@ export function createPush({ ntfyUrl, topic, token, log = console.log, fetchImpl
       if (!res.ok) throw new Error(`ntfy answered ${res.status}`);
       return true;
     } catch (err) {
-      log(`could not push: ${err.message}`);
+      log(`could not push: ${err.message}`, { level: 'warn', error: err });
       return false;
     }
   };

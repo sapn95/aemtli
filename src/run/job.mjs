@@ -44,6 +44,7 @@ import { jobCards } from './cards.mjs';
 import { jobCalendar } from './calendar.mjs';
 import { parseSwissQr } from './swissqr.mjs';
 import { buildPain001 } from './pain001.mjs';
+import { errorOutline } from '../log.mjs';
 
 export const DEFAULT_MODEL = 'claude-haiku-5-5';
 const THINKING_ROOM = 2048;
@@ -139,6 +140,9 @@ export async function runJob({
   // The first wait before a push is tried again; it doubles each time.
   retryMs = 2000,
   now = () => new Date(),
+  // The pod's own log (log.mjs): what the runner did, in names and numbers.
+  // What a job writes with ctx.log stays in run.log, with the run.
+  podLog = () => {},
 }) {
   if (!RECIPE_NAME.test(name)) throw new Error(`not a job name: ${name}`);
   const file = join(recipesDir, `${name}.mjs`);
@@ -170,6 +174,9 @@ export async function runJob({
       logged = cap;
     }
   };
+
+  const say = (message, fields = {}) => podLog(message, { recipe: name, run: id, ...fields });
+  say('started', { trigger });
 
   // Next to the job's runs, on the one volume a run may write.
   const statePath = join(dataDir, 'runs', name, 'state.json');
@@ -209,6 +216,7 @@ export async function runJob({
       const line = String(message);
       problems.push(line);
       log(`problem: ${line}`);
+      say('a problem was recorded', { level: 'warn', problems: problems.length });
       return line;
     },
     fetch: fetchImpl,
@@ -342,6 +350,7 @@ export async function runJob({
           } catch (err) {
             if (attempt === 3 || !CONNECT.has(err.cause?.code)) throw err;
             log(`could not reach ${relay ? 'the web pod' : 'ntfy'} (${err.cause?.code ?? err.message}), trying again`);
+            say(`could not reach ${relay ? 'the web pod' : 'ntfy'}, trying again`, { level: 'warn', code: err.cause?.code });
             await new Promise(resolve => setTimeout(resolve, retryMs * 2 ** attempt));
           }
         }
@@ -349,9 +358,11 @@ export async function runJob({
         // The web pod answers 200 with whether any channel took it.
         if (relay && !(await res.json().catch(() => ({}))).delivered) throw new Error('the web pod had no channel that took it');
         log('notified');
+        say('notified');
         return true;
       } catch (err) {
         log(`could not notify: ${err.message}`);
+        say('could not notify', { level: 'warn', error: err });
         return false;
       }
     },
@@ -368,7 +379,7 @@ export async function runJob({
     mcp(gateway) {
       const url = gateways[gateway];
       if (!url) throw new Error(`no gateway "${gateway}" in MCP_GATEWAYS`);
-      const client = createMcpClient(url, { fetchImpl, log });
+      const client = createMcpClient(url, { fetchImpl, log: line => { log(line); say(line, { level: 'warn', gateway }); } });
       clients.push(client);
       return client;
     },
@@ -404,6 +415,7 @@ export async function runJob({
       tokens.output += response.usage?.output_tokens ?? 0;
       tokens.total = tokens.input + tokens.output;
       log(`asked ${model}: ${response.usage?.input_tokens ?? 0} in, ${response.usage?.output_tokens ?? 0} out`);
+      say(`asked ${model}`, { model, in: response.usage?.input_tokens ?? 0, out: response.usage?.output_tokens ?? 0 });
       const text = response.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
       if (response.stop_reason !== 'max_tokens') return text;
       // Thinking took it all: there is no answer to keep. Failing leaves the
@@ -426,6 +438,9 @@ export async function runJob({
     status = 'failed';
     error = err.message;
     log(`failed: ${err.stack ?? err.message}`, { last: true });
+    // Why is the job's own text and may repeat what it read: it stays with the
+    // run, and the pod's log gets where it was thrown and at which tool.
+    say('failed', { level: 'error', error: errorOutline(err), ...(err.tool ? { tool: err.tool } : {}) });
   } finally {
     await Promise.allSettled(clients.map(c => c.close()));
   }

@@ -82,6 +82,8 @@ export async function runRecipe({
   env = process.env,
   signal,
   now = () => new Date(),
+  // The pod's own log (log.mjs); goose's own output goes to run.log.
+  podLog = () => {},
 }) {
   if (!RECIPE_NAME.test(recipe)) throw new Error(`not a recipe name: ${recipe}`);
   const recipePath = join(recipesDir, `${recipe}.yaml`);
@@ -101,6 +103,7 @@ export async function runRecipe({
     model: env.GOOSE_MODEL ?? null,
   };
   writeJsonAtomic(join(dir, 'run.json'), record);
+  podLog('started', { recipe, run: id, trigger });
 
   // goose opens a recipe without following symlinks, and a ConfigMap mount
   // is nothing but symlinks (hello.yaml -> ..data/hello.yaml -> ...), so it

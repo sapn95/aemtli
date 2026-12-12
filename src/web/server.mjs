@@ -117,7 +117,8 @@ export function createApp(deps) {
       const { email } = await verify(req.headers['cf-access-jwt-assertion']);
       return email;
     } catch (err) {
-      log(`refused ${req.method} ${req.url}: ${err.message}`);
+      // The path only: a query string can carry what must not be in a log.
+      log(`refused ${req.method} ${req.url.split('?')[0]}: ${err.message}`, { level: 'warn', method: req.method, path: req.url.split('?')[0] });
       return null;
     }
   }
@@ -355,7 +356,7 @@ export function createApp(deps) {
       return sendJson(res, 404, { error: 'not found' });
     } catch (err) {
       if (res.headersSent) return res.end();
-      log(`chat ${id ?? ''}: ${err.message}`);
+      log(`chat ${id ?? ''}: ${err.message}`, { level: 'warn', chat: id ?? null, error: err });
       return sendJson(res, err.status ?? 502, { error: err.status ? err.message : 'goose did not answer' });
     }
   }
@@ -366,7 +367,7 @@ export function createApp(deps) {
     if (!item) return send(res, 404, 'application/json', JSON.stringify({ error: 'no such recipe' }));
     if (item.running) return send(res, 409, 'application/json', JSON.stringify({ error: 'already running' }));
     const job = await k8s.runNow(item.cronJob);
-    log(`manual run of ${name} as job ${job.metadata?.name}`);
+    log(`manual run of ${name} as job ${job.metadata?.name}`, { recipe: name, job: job.metadata?.name });
     return send(res, 202, 'application/json', JSON.stringify({ job: job.metadata?.name }));
   }
 
@@ -384,12 +385,12 @@ export function createApp(deps) {
     const site = req.headers['sec-fetch-site'];
     if (method === 'GET' && site && site !== 'same-origin') return crossSite(res);
     if (!gateways?.configured || !gateways.list.some(g => g.name === name)) return sendJson(res, 404, { error: 'no such gateway' });
-    if (method === 'POST') log(`${user} starts a new ${name} login`);
+    if (method === 'POST') log(`${user} starts a new ${name} login`, { gateway: name });
     let answer;
     try {
       answer = method === 'GET' ? await gateways.account(name) : await gateways.login(name);
     } catch (err) {
-      log(`gateway ${name}: ${err.message}`);
+      log(`gateway ${name}: ${err.message}`, { level: 'warn', gateway: name, error: err });
       return sendJson(res, 502, { error: err.name === 'TimeoutError' ? 'the gateway did not answer in time' : 'the gateway did not answer' });
     }
     if (answer.status === 404) return sendJson(res, 200, { login: false });
@@ -504,12 +505,12 @@ export function createApp(deps) {
       // A body that could not be read may have held a word for goose, and
       // deciding first would lose it without saying so.
       if (note === null) return send(res, 400, 'application/json', JSON.stringify({ error: 'a JSON body of at most 64 KB, or none' }));
-      log(`${user} ${verb === 'approve' ? 'approves' : 'rejects'} ${name}/${id}`);
+      log(`${user} ${verb === 'approve' ? 'approves' : 'rejects'} ${name}/${id}`, { gateway: name, approval: id });
       let decided;
       try {
         decided = await gateways.decide(name, id, verb);
       } catch (err) {
-        log(`gateway ${name}: ${err.message}`);
+        log(`gateway ${name}: ${err.message}`, { level: 'warn', gateway: name, error: err });
         return send(res, 502, 'application/json', JSON.stringify({ error: 'the gateway did not answer' }));
       }
       const body = { ...decided.body };
@@ -580,7 +581,7 @@ export function createApp(deps) {
         log(`${user} asks about ${about[1]}/${about[2]} in ${where}`);
         return sendJson(res, 202, { chat: where });
       } catch (err) {
-        log(`ask about ${about[1]}/${about[2]}: ${err.message}`);
+        log(`ask about ${about[1]}/${about[2]}: ${err.message}`, { level: 'warn', recipe: about[1], run: about[2], error: err });
         return sendJson(res, err.status ?? 502, { error: err.status ? err.message : 'goose did not answer' });
       }
     }
@@ -621,7 +622,7 @@ export function createApp(deps) {
       try {
         await route(req, res, user);
       } catch (err) {
-        log(`error on ${req.method} ${req.url}: ${err.message}`);
+        log(`error on ${req.method} ${req.url.split('?')[0]}: ${err.message}`, { level: 'error', method: req.method, path: req.url.split('?')[0], error: err });
         if (!res.headersSent) send(res, 500, 'text/plain', 'something went wrong; see the log');
       }
     },
@@ -646,13 +647,13 @@ export function startServer(deps, { port = 8080, host = '0.0.0.0' } = {}) {
   // this one request or socket, and the line says what it was.
   const server = createServer((req, res) => {
     app.handle(req, res).catch(err => {
-      log(`unhandled on ${req.method}: ${err.message}`);
+      log(`unhandled on ${req.method}: ${err.message}`, { level: 'error', method: req.method, error: err });
       if (!res.headersSent) res.writeHead(500).end();
     });
   });
   server.on('upgrade', (req, socket, head) => {
     app.upgrade(req, socket, head).catch(err => {
-      log(`unhandled on upgrade: ${err.message}`);
+      log(`unhandled on upgrade: ${err.message}`, { level: 'error', error: err });
       socket.destroy();
     });
   });

@@ -125,7 +125,7 @@ export function createWebPush({ vapid, subject, file, log = console.log, fetchIm
         try { return [{ ...checkSubscription(s), added: s.added }]; } catch { return []; }
       });
     } catch (err) {
-      log(`the push subscriptions could not be read and start empty: ${err.message}`);
+      log(`the push subscriptions could not be read and start empty: ${err.message}`, { level: 'warn', error: err });
     }
   }
   const save = () => writeJsonAtomic(file, subs);
@@ -189,9 +189,9 @@ export function createWebPush({ vapid, subject, file, log = console.log, fetchIm
           const status = await deliver(sub, payload);
           if (status >= 200 && status < 300) delivered += 1;
           else if (status === 404 || status === 410) gone.push(sub.endpoint);
-          else log(`push to ${host} answered ${status}`);
+          else log(`push to ${host} answered ${status}`, { level: 'warn', status });
         } catch (err) {
-          log(`could not push to ${host}: ${err.message}`);
+          log(`could not push to ${host}: ${err.message}`, { level: 'warn', error: err });
         }
       }));
       if (gone.length) {

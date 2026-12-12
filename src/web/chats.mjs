@@ -312,7 +312,7 @@ export function createChatBroker({ connect, cwd, mcpServers = [], notify = () =>
         try {
           onMessage(typeof event.data === 'string' ? event.data : String(event.data));
         } catch (err) {
-          log(`chat: a message from goose was not understood: ${err.message}`);
+          log(`chat: a message from goose was not understood: ${err.message}`, { level: 'warn', error: err });
         }
       };
       ws.onclose = () => {
@@ -328,7 +328,7 @@ export function createChatBroker({ connect, cwd, mcpServers = [], notify = () =>
         ready = null;
         for (const c of chats.values()) c.loaded = false;
         reject(new Error('the connection to goose closed'));
-        if (!closed) log('chat: the connection to goose closed');
+        if (!closed) log('chat: the connection to goose closed', { level: 'warn' });
       };
       ws.onopen = () => {
         // A goose that refuses or never answers is closed, so the next call

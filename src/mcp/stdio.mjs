@@ -1,7 +1,10 @@
 // A small MCP server over stdio: newline-delimited JSON-RPC, as the MCP stdio
 // transport defines it. Tools only, which is all the gateways ask of one.
-// stdout is the protocol, so anything to log goes to stderr.
+// stdout is the protocol, so anything to log goes to stderr: the same lines
+// as everywhere (log.mjs), always as JSON, because the gateway that runs this
+// server reads them and passes them on with their fields.
 import { createInterface } from 'node:readline';
+import { createLogger } from '../log.mjs';
 
 const PROTOCOL = '2025-06-18';
 // Versions this server speaks; a client asking for another gets PROTOCOL.
@@ -12,7 +15,7 @@ const SUPPORTED = new Set([PROTOCOL, '2025-03-26', '2024-11-05']);
  * `input` and `output`. A tool's result goes back as JSON text; a thrown
  * error goes back as a tool error with its message, so the agent reads why.
  */
-export function serveStdio({ name, version, tools, input = process.stdin, output = process.stdout, log = m => process.stderr.write(`${m}\n`) }) {
+export function serveStdio({ name, version, tools, input = process.stdin, output = process.stdout, log = createLogger({ component: name, write: line => process.stderr.write(line) }) }) {
   const byName = new Map(tools.map(t => [t.name, t]));
   const send = message => output.write(`${JSON.stringify(message)}\n`);
   const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
@@ -33,7 +36,11 @@ export function serveStdio({ name, version, tools, input = process.stdin, output
           const result = await tool.run(m.params.arguments ?? {});
           return reply(m.id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
         } catch (err) {
-          log(`${tool.name}: ${err.message}`);
+          // The caller reads why in the answer. The log gets the tool's name
+          // and the error's code: a message here often repeats an argument
+          // ("no column Later"), and an argument's value is not for a log.
+          const code = err.status ?? err.code ?? err.cause?.code;
+          log(`${tool.name}: failed`, { level: 'warn', tool: tool.name, ...(code === undefined ? {} : { code }) });
           return reply(m.id, { content: [{ type: 'text', text: err.message }], isError: true });
         }
       }
