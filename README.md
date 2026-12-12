@@ -25,6 +25,7 @@ goose at a provider with an API key, or at an Ollama on another machine.
 | `aemtli mcp-github` | The owner's repositories through a GitHub App: read, merge a green pull request, tag a release. See [The repositories](#the-repositories). |
 | `aemtli mcp-transport` | The Swiss public transport timetable: stations, connections and departure boards. See [Trains and buses](#trains-and-buses). |
 | `aemtli mcp-cluster` | What is wrong in the cluster, and the few handgrips that put most of it right. See [The cluster keeps watch](#the-cluster-keeps-watch). |
+| `aemtli mcp-fixes` | The cluster's manifests in the GitOps repository: a fix as a pull request, and a merge for the few fixes that need no person. See [Fixes through git](#fixes-through-git). |
 
 One image holds all of them: goose, node and npm (for MCP servers started with
 `npx`), uv and python (for `uvx`), and the app.
@@ -689,6 +690,152 @@ problem, and asks the model for a two-line diagnosis from the log and the
 events only for a new problem. A run that finds nothing new uses no tokens.
 What it cannot put right waits for a fix in git, which goose can propose in
 the chat with the same tools.
+
+## Fixes through git
+
+`aemtli mcp-fixes` hands a chore the cluster's manifests as they stand in
+the GitOps repository, and two ways to change them. A fix as whole files
+becomes a pull request that a person merges. A number that only has to go
+up, such as a memory limit after a kill or a probe's timeout, becomes a pull
+request that ämtli merges itself once its checks are green.
+
+| Tool | |
+| --- | --- |
+| `fixes_folders`, `fixes_files`, `fixes_read`, `fixes_find`, `fixes_open` | read |
+| `fixes_propose` | the whole new text of 1 to 3 manifests of one folder: one commit, one pull request |
+| `fixes_raise` | 1 to 4 values that are there, each to a higher number: one commit, one pull request |
+| `fixes_merge` | one fix into the branch the cluster follows, by rebase, if all of it is harmless |
+| `fixes_revert` | a pull request that takes a merged fix back |
+
+The chore reads logs and events, and strangers write part of those. So
+nothing here depends on who asks, or on what a pull request says about
+itself:
+
+- Two lists of folders under `FIXES_PATH` say where. `fixes_propose` writes
+  in `FIXES_FOLDERS`. `fixes_raise` writes in `FIXES_FREE_FOLDERS`, and
+  `fixes_merge` merges only there. The tools read in both, and a list left
+  out allows nothing. `fixes_folders` answers the two lists.
+- A path is a folder of those lists, then plain names, then `.yaml` or
+  `.yml`. Nothing outside the manifests folder can be named, and no name
+  begins with a dot, which keeps `.github` out of reach.
+- No tool adds, removes or renames a file. Only plain files count: a
+  symbolic link or an executable file is not read, written or merged. A
+  manifest is 64 KB at most and has to parse as YAML.
+- `fixes_raise` takes no text for a file. It names a value by its file, the
+  kind and name of its document, and its place as `fixes_find` lists it,
+  for example `spec.template.spec.containers[0].resources.limits.memory`,
+  and gives a higher number. The server writes that number where the old
+  one stood, and every other byte of the file stays.
+- `fixes_merge` goes by the change in git and nothing else. It reads the
+  commit, its parent and the branch through the Git Data API. The pull
+  request has to be on a branch `aemtli-fix/...` of the same repository, as
+  one commit with one parent, and its head has to be the commit the caller
+  names. Every check on that commit is green, at least one passed, and
+  every one was read. GitHub calls the pull request clean, and the branch
+  has not changed a file of the fix since the fix was written. Every file
+  lies in a free folder, and the judge below calls the whole change
+  harmless.
+- The words of the caller are data. `problem` and `why` stand in the pull
+  request inside a fence, where GitHub shows them letter for letter, and
+  `why` under a line that says it is ämtli's own reasoning and that no
+  person has checked it. In the title every `@` and `#` is written so that
+  nobody is mentioned and nothing is referenced. The commit message is
+  written by the server alone, because GitHub acts on what a commit says:
+  it closes issues and skips checks.
+
+The judge (`src/mcp/fix-judge.mjs`) compares each file before and after. A
+change is harmless when at most four values differ in all, each is on the
+list below, each goes up to at most twice what it was and at most to its
+cap, no request ends above its limit, and no other byte of the file differs.
+
+| Value | Cap |
+| --- | --- |
+| `resources.limits.memory` of a container or an init container | `2Gi` |
+| `resources.requests.memory` | `1Gi` |
+| `resources.limits.cpu` | `2` |
+| `resources.requests.cpu` | `1` |
+| `timeoutSeconds`, `periodSeconds` and `initialDelaySeconds` of a container's liveness, readiness or startup probe | `600` |
+| `failureThreshold` of the same probes | `60` |
+| `terminationGracePeriodSeconds` of the pod | `600` |
+| `activeDeadlineSeconds` of a Job, or of a CronJob's Job | `14400` |
+| `startingDeadlineSeconds` of a CronJob | `3600` |
+
+The values count in a Deployment, StatefulSet or DaemonSet (`apps/v1`) and
+in a CronJob (`batch/v1`). A plain Job (`batch/v1`) has only its
+`activeDeadlineSeconds` on the list. Kubernetes refuses every change to the
+pod of a Job that exists, and a refused manifest stops the sync of the whole
+application, so a raise there would not be harmless. For the same reason no
+container's resources are raised in a pod that sets `resources` for all its
+containers together. Kubernetes refuses a container limit above the pod's,
+and requests that add up to more than the pod's, and the judge does not work
+those sums out. An init container's probes are not on the list either.
+
+A number is digits, at most three after the point, and a unit: no sign, no
+exponent, no leading zero. A changed comment, a moved line, a new key, other
+quotes or another document are differences besides the values, so each
+waits for a person. So does a document with an anchor, an alias, a tag, a
+merge key or a YAML directive, a value inside `{ ... }` or `[ ... ]`, a
+`kustomization.yaml` and a Helm values file. `fixes_find` lists these
+values for the documents of one kind and name, each with the container it
+belongs to and how far a raise would take it (`upTo`, `null` when not at
+all).
+
+Harmless means that the manifest stays valid and only grows within its
+bounds. It does not mean that the cluster has room. A larger request, or a
+larger limit on a container that names no request (Kubernetes then takes
+the limit as the request), can leave a pod Pending. The deployment's heal
+job takes a raise back when the workload is worse off after it.
+
+When `fixes_merge` does not merge, it answers `{ merged: false, why,
+detail }` with the first of these that holds:
+
+| `why` | |
+| --- | --- |
+| `moved` | the head is not the commit the caller named |
+| `red` | a check failed, which is told at once, or all are in and none passed |
+| `pending` | a check is still to come, none has reported yet, or not all could be read |
+| `not-clean` | GitHub does not call it clean (a draft, a conflict, behind its base), or the branch changed a file of the fix since it was written |
+| `not-free-folder` | a file lies outside `FIXES_FREE_FOLDERS` |
+| `not-harmless` | the judge's reasons, a description without the line that names the fix's problem, or more than one commit, which is said before the folder is looked at |
+| `limit` | the day's merges are used up, or the same problem was fixed less than a day ago |
+
+The last three are only said of a pull request whose checks are green,
+which is when a chore can ask the owner for the click.
+
+The counts hold whatever the caller does. `FIXES_MAX_OPEN` fixes may be open
+at once, reverts included, and one per problem (`key`): `fixes_propose` and
+`fixes_raise` open nothing beyond that and name the fixes that are open.
+`fixes_merge` merges `FIXES_MAX_PER_DAY` fixes in 24 hours, counting every
+merged fix whoever merged it, and no second one for the same problem within
+a day.
+
+`fixes_revert` takes a merged fix back: a pull request that puts every file
+it changed back to what it was, if the branch still holds exactly what the
+fix wrote. `fixes_merge` merges it when it is the exact undoing of a fix
+that was harmless itself. A revert is not counted, and no count stops one.
+
+One thing this cannot rule out: between its last look and GitHub's own
+merge the branch can move, and GitHub has no way to merge onto a named
+commit. A change to a file of the fix that reaches the branch in that
+moment is combined with the fix by GitHub, and nobody judged the two
+together. Branch protection applies as for anyone: a required check that
+is red stops the merge.
+
+The tools are made to be allowed in the gateway's policy. Three of them
+only open pull requests, and what `fixes_merge` merges is decided by the
+rules above, whoever calls it. `github_merge` of the repositories gateway
+stays held.
+
+Settings: `FIXES_REPO` (`owner/name`), `FIXES_PATH` (the folder the
+manifests live in), `FIXES_BRANCH` (`main`), `FIXES_FOLDERS` and
+`FIXES_FREE_FOLDERS` (comma-separated, each one plain folder name; any
+other entry stops the server at its start), `FIXES_MAX_PER_DAY` (3),
+`FIXES_MAX_OPEN` (3), `FIXES_TOKEN_FILE`, and for a different host
+`GITHUB_API`. Without `FIXES_TOKEN_FILE` it uses the GitHub App
+(`GITHUB_APP_ID`, `GITHUB_APP_KEY_FILE`) and asks for a token that reaches
+only `FIXES_REPO`, with Contents and Pull requests to write, Checks and
+Commit statuses to read, and nothing else. A token in a file should be a
+fine-grained one with the same permissions and no Workflows permission.
 
 ## A chore whose pod is lost
 
