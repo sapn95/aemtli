@@ -21,23 +21,57 @@ import { serveStdio } from '../src/mcp/stdio.mjs';
 import { parseGateways, createGatewayClient, createNotifier, createPush } from '../src/web/approvals.mjs';
 import { createWebPush, loadVapidKey } from '../src/web/webpush.mjs';
 import { createNotify, startNotifyServer } from '../src/web/notify.mjs';
+import { createLogger, logFormat, gatewayName } from '../src/log.mjs';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const env = process.env;
 
-/** One timestamped line to stdout, where a pod's log goes. */
-function log(message) {
-  console.log(`${new Date().toISOString()} ${message}`);
+const [command, ...rest] = process.argv.slice(2);
+
+// One line per event to stdout, where a pod's log goes: JSON with fields in a
+// pod, plain text on a terminal (src/log.mjs). An MCP server on stdio speaks
+// its protocol on stdout, so its lines go to stderr, as JSON for the gateway
+// that reads them.
+const onStdio = /^mcp-(?!gateway$)/.test(command ?? '');
+const log = createLogger({
+  component: command ?? 'aemtli',
+  format: onStdio ? 'json' : logFormat(env),
+  write: line => (onStdio ? process.stderr : process.stdout).write(line),
+});
+
+/** Says why nothing can start (a setting that is missing or wrong) and ends with 2. */
+function stop(message) {
+  log(message, { level: 'error' });
+  process.exit(2);
+}
+
+// What nothing caught: one line with the stack, then out with 1, as node
+// would have left by itself, only that the line can be found afterwards.
+for (const event of ['uncaughtException', 'unhandledRejection']) {
+  process.on(event, err => {
+    log(`${event}: ${err?.message ?? err}`, { level: 'error', error: err });
+    process.exit(1);
+  });
 }
 
 /** The run statuses that are not a failure of the run itself. */
 const DONE = new Set(['succeeded', 'degraded']);
 
+/**
+ * How a run ended, as the fields of its last log line. Why it failed is on
+ * its page: the reason is the job's or goose's own text and may repeat what
+ * they read, which is not for a log.
+ */
+const ended = record => ({
+  recipe: record.recipe, run: record.id, status: record.status, ms: record.durationMs, tokens: record.tokens?.total ?? 0,
+  ...(record.problems?.length ? { problems: record.problems.length } : {}),
+  ...(DONE.has(record.status) ? {} : { level: 'error' }),
+});
+
 /** Reads a required setting or stops with a message naming it. */
 function required(name) {
   if (!env[name]) {
-    console.error(`${name} must be set`);
-    process.exit(2);
+    stop(`${name} must be set`);
   }
   return env[name];
 }
@@ -86,13 +120,13 @@ async function run(args) {
     keep: keepRuns(),
     trigger: env.AEMTLI_TRIGGER || 'manual',
     signal: controller.signal,
+    podLog: log,
     });
   } catch (err) {
     // A missing recipe file or a bad name: nothing ran, so nothing is recorded.
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   }
-  log(`${record.recipe} ${record.id}: ${record.status}${record.error ? ` (${record.error.split('\n')[0]})` : ''}`);
+  log(`${record.recipe} ${record.id}: ${record.status}`, { ...ended(record), exitCode: record.exitCode });
   // "degraded" is a run that did its work and said what it could not do: the
   // report carries that and the status word on the page is amber. A failing
   // pod would claim the run never happened, and with backoffLimit 0 the
@@ -104,8 +138,7 @@ async function run(args) {
 async function web() {
   const authMode = env.AUTH_MODE ?? 'access';
   if (!['access', 'none'].includes(authMode)) {
-    console.error('AUTH_MODE must be "access" or "none"');
-    process.exit(2);
+    stop('AUTH_MODE must be "access" or "none"');
   }
   // The origin checks on "Run now" and on the chat WebSocket are what stop
   // another site from using the owner's Access cookie. Without an origin to
@@ -119,21 +152,18 @@ async function web() {
   try {
     publicOrigin = env.PUBLIC_ORIGIN ? new URL(env.PUBLIC_ORIGIN).origin : undefined;
   } catch {
-    console.error('PUBLIC_ORIGIN must be a URL such as https://chores.example.com');
-    process.exit(2);
+    stop('PUBLIC_ORIGIN must be a URL such as https://chores.example.com');
   }
   const teamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? '').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   if (env.K8S_BASE_URL && !(env.K8S_NAMESPACE && env.K8S_TOKEN)) {
-    console.error('K8S_BASE_URL needs K8S_NAMESPACE and K8S_TOKEN as well');
-    process.exit(2);
+    stop('K8S_BASE_URL needs K8S_NAMESPACE and K8S_TOKEN as well');
   }
   // A misspelt zone would turn every dashboard request into a 500.
   const timeZone = env.DISPLAY_TIME_ZONE || 'UTC';
   try {
     new Intl.DateTimeFormat('en-GB', { timeZone });
   } catch {
-    console.error('DISPLAY_TIME_ZONE must be an IANA zone such as Europe/Zurich');
-    process.exit(2);
+    stop('DISPLAY_TIME_ZONE must be an IANA zone such as Europe/Zurich');
   }
   const verify = authMode === 'none' ? null : createAccessVerifier({
     teamDomain: required('CF_ACCESS_TEAM_DOMAIN') && teamDomain,
@@ -145,8 +175,7 @@ async function web() {
   try {
     gateways = createGatewayClient({ gateways: parseGateways(env.GATEWAYS, env.GATEWAY_TOKENS_DIR) });
   } catch (err) {
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   }
   // The ways a push goes out: Web Push to the devices that turned it on,
   // and ntfy where it is set up. Either is optional.
@@ -172,8 +201,7 @@ async function web() {
         log,
       });
     } catch (err) {
-      console.error(`Web Push: ${err.message}`);
-      process.exit(2);
+      stop(`Web Push: ${err.message}`);
     }
     channels.push(async message => (await webPush.send(message)) > 0);
   }
@@ -255,8 +283,7 @@ async function job(args) {
   try {
     gateways = JSON.parse(env.MCP_GATEWAYS ?? '{}');
   } catch {
-    console.error('MCP_GATEWAYS must be JSON: {"epost":"http://aemtli-mcp-epost:8080/mcp"}');
-    process.exit(2);
+    stop('MCP_GATEWAYS must be JSON: {"epost":"http://aemtli-mcp-epost:8080/mcp"}');
   }
   const params = Object.fromEntries((values.param ?? []).map(p => {
     const at = p.indexOf('=');
@@ -270,11 +297,11 @@ async function job(args) {
     keep: keepRuns(),
     params,
     gateways,
+    podLog: log,
   }).catch(err => {
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   });
-  log(`${record.recipe} ${record.id}: ${record.status}${record.error ? ` (${record.error})` : ''}, ${record.tokens.total} tokens`);
+  log(`${record.recipe} ${record.id}: ${record.status}, ${record.tokens.total} tokens`, ended(record));
   // "degraded" is a run that did its work and said what it could not do: the
   // report carries that and the status word on the page is amber. A failing
   // pod would claim the run never happened, and with backoffLimit 0 the
@@ -286,10 +313,9 @@ async function job(args) {
 async function mcpGateway() {
   let started;
   try {
-    started = await startGateway(env, { version, log });
+    started = await startGateway(env, { version, log: log.child({ gateway: gatewayName(env) }) });
   } catch (err) {
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   }
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, async () => {
@@ -309,8 +335,7 @@ async function mcpKanban() {
   try {
     kanban = createKanban({ baseUrl: required('KANBAN_URL'), as: env.KANBAN_AS, userHeader: env.KANBAN_USER_HEADER });
   } catch (err) {
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   }
   await serveStdio({ name: 'aemtli-kanban', version, tools: kanbanTools(kanban) });
 }
@@ -343,8 +368,7 @@ async function mcpRecipes() {
       branchPrefix: env.RECIPES_BRANCH_PREFIX || undefined,
     });
   } catch (err) {
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   }
   await serveStdio({ name: 'aemtli-recipes', version, tools: recipeTools(recipes) });
 }
@@ -373,8 +397,7 @@ async function mcpGitHub() {
     const owner = required('GITHUB_OWNER');
     github = createGitHub({ owner, token: appAuth(owner), api: env.GITHUB_API || undefined });
   } catch (err) {
-    console.error(err.message);
-    process.exit(2);
+    stop(err.message);
   }
   await serveStdio({ name: 'aemtli-github', version, tools: githubTools(github) });
 }
@@ -413,7 +436,6 @@ async function mcpCluster() {
   });
 }
 
-const [command, ...rest] = process.argv.slice(2);
 if (command === 'run') await run(rest);
 else if (command === 'job') await job(rest);
 else if (command === 'web') await web();

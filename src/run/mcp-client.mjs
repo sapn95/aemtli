@@ -99,17 +99,18 @@ export function createMcpClient(url, { fetchImpl = fetch, timeoutMs = 130_000, c
      * not an error, its text says it waits.
      */
     async call(name, args = {}) {
-      const { result } = (await inSession('tools/call', { name, arguments: args })).body;
+      // An error says which tool it was at, for whoever logs it by name only.
+      const { result } = (await inSession('tools/call', { name, arguments: args }).catch(err => { throw Object.assign(err, { tool: name }); })).body;
       return { text: textOf(result), isError: Boolean(result?.isError), result };
     },
     /** Calls a tool whose answer is JSON, and parses it. Throws on an error result. */
     async json(name, args = {}) {
       const { text, isError } = await this.call(name, args);
-      if (isError) throw new Error(`${name}: ${text.slice(0, 300)}`);
+      if (isError) throw Object.assign(new Error(`${name}: ${text.slice(0, 300)}`), { tool: name });
       try {
         return JSON.parse(text);
       } catch {
-        throw new Error(`${name} did not answer JSON: ${text.slice(0, 200)}`);
+        throw Object.assign(new Error(`${name} did not answer JSON: ${text.slice(0, 200)}`), { tool: name });
       }
     },
     async close() {

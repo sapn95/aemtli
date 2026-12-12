@@ -14,6 +14,22 @@ const MAX_LINE = 24 * 1024 * 1024;
 const MB = Math.round(MAX_LINE / 1024 / 1024);
 
 /**
+ * A line of stderr that ämtli's own logger wrote, as its message and fields,
+ * or null for anything else. The server's name goes along as `server`; the
+ * time is the gateway's own.
+ */
+function ownLine(line) {
+  if (!line.startsWith('{"time":') || line.length > 16_384) return null;
+  try {
+    const { time, level, component, message, ...fields } = JSON.parse(line);
+    if (typeof time !== 'string' || typeof component !== 'string' || typeof message !== 'string') return null;
+    return { message: message.slice(0, 300), fields: { ...fields, server: component, level } };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Starts `command` (an argv array) with `env`. Returns `request`, which
  * resolves with the JSON-RPC response object (result or error), `notify`,
  * `close`, and `exited`, a promise for the exit code.
@@ -40,15 +56,22 @@ export function spawnChild(command, { env = process.env, timeoutMs = 120_000, lo
   };
   child.on('exit', code => end(code, `the MCP server exited (${code ?? 'signal'})`));
   child.on('error', err => {
-    log(`MCP server did not start: ${err.message}`);
+    log(`MCP server did not start: ${err.message}`, { level: 'error', error: err });
     end(null, `the MCP server did not start: ${err.message}`);
   });
   // Writing to a process that is gone is an EPIPE on stdin, not a crash.
   child.stdin.on('error', () => {});
   // stderr is the server's own log. Kept short: it can echo what it handles.
+  // A server of ämtli's own writes the same lines as the gateway does (see
+  // log.mjs), and those keep their fields instead of becoming one string.
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => {
-    for (const line of chunk.split('\n')) if (line.trim()) log(`mcp: ${line.slice(0, 300)}`);
+    for (const line of chunk.split('\n')) {
+      if (!line.trim()) continue;
+      const own = ownLine(line);
+      if (own) log(own.message, own.fields);
+      else log(`mcp: ${line.slice(0, 300)}`, { source: 'server' });
+    }
   });
 
   const write = message => {
@@ -59,7 +82,7 @@ export function spawnChild(command, { env = process.env, timeoutMs = 120_000, lo
   child.stdout.on('data', chunk => {
     buffer += chunk;
     if (buffer.length > MAX_LINE) {
-      log(`MCP server sent a line over ${MB} MB; stopping it`);
+      log(`MCP server sent a line over ${MB} MB; stopping it`, { level: 'error' });
       child.kill();
       return;
     }
@@ -76,7 +99,7 @@ export function spawnChild(command, { env = process.env, timeoutMs = 120_000, lo
     try {
       message = JSON.parse(line);
     } catch {
-      log('MCP server wrote a line that is not JSON');
+      log('MCP server wrote a line that is not JSON', { level: 'warn' });
       return;
     }
     if (message.id !== undefined && !message.method) {

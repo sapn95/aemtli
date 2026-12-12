@@ -54,6 +54,11 @@ function heldText(tool, id) {
     + 'Do not call it again. Say in your answer that it is waiting for approval.';
 }
 
+/** How much text a tools/call result carries, in bytes: its size, for the log. */
+function resultBytes(result) {
+  return (result?.content ?? []).reduce((n, c) => n + (typeof c.text === 'string' ? Buffer.byteLength(c.text) : 0), 0);
+}
+
 /** The text of a tools/call result. */
 function resultText(result) {
   const parts = (result?.content ?? []).map(c => (c.type === 'text' ? c.text : `[${c.type}]`));
@@ -152,6 +157,10 @@ export function createGateway({ command, env = process.env, policy, approvals, a
     const reply = r => ({ jsonrpc: '2.0', id: message.id, ...(r.error ? { error: r.error } : { result: r.result }) });
     const fail = (code, text) => ({ jsonrpc: '2.0', id: message.id, error: { code, message: text } });
     if (!REQUESTS.has(message.method)) return fail(-32601, `${message.method} is not available through the gateway`);
+    // The tool a call is for, once it may run: the log says how it went and
+    // how long it took, and never what it was called with.
+    let tool = null;
+    const began = Date.now();
     try {
       if (message.method === 'tools/call') {
         const name = message.params?.name;
@@ -162,17 +171,23 @@ export function createGateway({ command, env = process.env, policy, approvals, a
         if (decision === 'deny') return fail(-32602, `Unknown tool: ${name}`);
         if (decision === 'approve') {
           const held = approvals.hold(name, message.params?.arguments ?? {});
-          log(`held ${name} as ${held.id}`);
+          log(`held ${name} as ${held.id}`, { tool: name, approval: held.id });
           return { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: heldText(name, held.id) }] } };
         }
-        log(`call ${name}`);
+        log(`call ${name}`, { tool: name });
+        tool = name;
       }
       const response = await session.child.request(message.method, message.params);
+      if (tool) {
+        const outcome = response.error || response.result?.isError ? 'error' : 'ok';
+        log(`${tool}: ${outcome}`, { tool, outcome, ms: Date.now() - began, bytes: resultBytes(response.result), ...(outcome === 'ok' ? {} : { level: 'warn' }) });
+      }
       if (message.method === 'tools/list' && Array.isArray(response.result?.tools)) {
         response.result.tools = filterTools(response.result.tools);
       }
       return reply(response);
     } catch (err) {
+      if (tool) log(`${tool}: failed`, { tool, outcome: 'failed', ms: Date.now() - began, level: 'warn', error: err });
       return { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: err.message } };
     }
   }
@@ -230,11 +245,13 @@ export function createGateway({ command, env = process.env, policy, approvals, a
       // A notification gets no answer, so only the harmless ones pass. A
       // tools/call without an id would otherwise reach the server unpoliced.
       else if (NOTIFICATIONS.has(message.method)) session.child.notify(message.method, message.params);
-      else if (message.method) log(`dropped notification ${String(message.method).slice(0, 60)}`);
+      else if (message.method) log(`dropped notification ${String(message.method).slice(0, 60)}`, { level: 'warn' });
       // A response from the client would answer a request of ours; we send none.
     }
     // A session whose initialize failed is gone before the client learns its id.
     if (created && replies[0]?.error) close(created);
+    // Who came: a job or the chat, by the name the client gives itself.
+    else if (created) log(`session for ${String(messages[0].params?.clientInfo?.name ?? 'a client').slice(0, 40)}`, { sessions: sessions.size });
     const headers = created && sessions.has(created) ? { 'mcp-session-id': created } : {};
     if (!replies.length) {
       res.writeHead(202, headers);
@@ -343,7 +360,7 @@ export function createGateway({ command, env = process.env, policy, approvals, a
     }
     if (req.method === 'POST' && path === '/account/login') {
       if (!account?.login) return json(res, 404, { error: 'no login to renew' });
-      log(`login with ${account.login.tool}`);
+      log(`login with ${account.login.tool}`, { tool: account.login.tool });
       return json(res, 200, await startLogin());
     }
     const action = path.match(/^\/approvals\/([^/]+)\/(approve|reject)$/);
@@ -351,10 +368,11 @@ export function createGateway({ command, env = process.env, policy, approvals, a
       const [, id, verb] = action;
       const record = approvals.claim(id, verb === 'approve' ? 'running' : 'rejected');
       if (!record) return json(res, 409, { error: 'not pending' });
-      log(`${verb === 'approve' ? 'approved' : 'rejected'} ${record.tool} ${id}`);
+      log(`${verb === 'approve' ? 'approved' : 'rejected'} ${record.tool} ${id}`, { tool: record.tool, approval: id });
       if (verb === 'reject') return json(res, 200, record);
+      const began = Date.now();
       const outcome = await execute(record);
-      log(`${record.tool} ${id}: ${outcome.ok ? 'done' : 'failed'}`);
+      log(`${record.tool} ${id}: ${outcome.ok ? 'done' : 'failed'}`, { tool: record.tool, approval: id, outcome: outcome.ok ? 'ok' : 'failed', ms: Date.now() - began, ...(outcome.ok ? {} : { level: 'warn' }) });
       return json(res, 200, approvals.finish(id, outcome));
     }
     return json(res, 404, { error: 'not found' });
@@ -396,13 +414,13 @@ export async function startGateway(env = process.env, { version = '0', log = con
   const account = parseAccount(env.GATEWAY_ACCOUNT);
   const approvals = createApprovals({ dir: `${env.STATE_DIR ?? '/state'}/approvals` });
   // The server gets the gateway's environment minus the gateway's own settings.
-  const own = new Set(['MCP_COMMAND', 'POLICY_FILE', 'ADMIN_TOKEN_FILE', 'STATE_DIR', 'PORT', 'ADMIN_PORT', 'HOST', 'GATEWAY_ACCOUNT']);
+  const own = new Set(['MCP_COMMAND', 'POLICY_FILE', 'ADMIN_TOKEN_FILE', 'STATE_DIR', 'PORT', 'ADMIN_PORT', 'HOST', 'GATEWAY_ACCOUNT', 'GATEWAY_NAME']);
   const childEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !own.has(k)));
   const gateway = createGateway({ command, env: childEnv, policy, approvals, adminToken, account, version, log });
   const host = env.HOST ?? '0.0.0.0';
   const listen = (handler, port) => new Promise((resolve, reject) => {
     const server = createServer((req, res) => handler(req, res).catch(err => {
-      log(`error: ${err.message}`);
+      log(`error: ${err.message}`, { level: 'error', error: err });
       if (!res.headersSent) json(res, 500, { error: 'internal error' });
     }));
     server.on('error', reject);

@@ -46,6 +46,20 @@ export function createModelProxy({ upstream, header, prefix = '', key, allow = [
       res.writeHead(400);
       return res.end();
     }
+    // One line per call once it is over: what was asked for, how the provider
+    // answered and how long it took. The path without its query, and nothing
+    // of the body: a prompt is not for a log.
+    const began = Date.now();
+    let request;
+    res.once('close', () => {
+      const status = res.statusCode;
+      log(`${req.method} ${path} ${status}`, {
+        method: req.method, path, status, ms: Date.now() - began,
+        ...(request ? { request } : {}),
+        ...(res.writableFinished ? {} : { cut: true }),
+        ...(status >= 400 || !res.writableFinished ? { level: 'warn' } : {}),
+      });
+    });
     // Only the API's own paths, and no dot segments to walk out of them.
     if (!['GET', 'POST'].includes(req.method) || !allow.some(p => path.startsWith(p)) || path.includes('..')) {
       res.writeHead(403, { 'content-type': 'text/plain' });
@@ -55,7 +69,7 @@ export function createModelProxy({ upstream, header, prefix = '', key, allow = [
     try {
       secret = key();
     } catch (err) {
-      log(`no model key: ${err.message}`);
+      log(`no model key: ${err.message}`, { level: 'error' });
       res.writeHead(503, { 'content-type': 'text/plain' });
       return res.end('the model key is not configured');
     }
@@ -68,12 +82,14 @@ export function createModelProxy({ upstream, header, prefix = '', key, allow = [
       // Long generations stream for minutes; this bounds a silent connection.
       timeout: 600_000,
     }, upstreamRes => {
+      // The provider's id for the call, which is what its support asks for.
+      request = [upstreamRes.headers['request-id']].flat()[0];
       res.writeHead(upstreamRes.statusCode, pass(upstreamRes.headers));
       upstreamRes.pipe(res);
     });
     out.on('timeout', () => out.destroy(new Error('upstream timed out')));
     out.on('error', err => {
-      log(`upstream error on ${req.method} ${path}: ${err.message}`);
+      log(`upstream error on ${req.method} ${path}: ${err.message}`, { level: 'error', method: req.method, path, error: err });
       if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
       res.end();
     });

@@ -17,7 +17,7 @@ import { timingSafeEqual, createHash } from 'node:crypto';
 export function createNotify(channels, log = console.log) {
   return async message => {
     const results = await Promise.all(channels.map(channel => channel(message).catch(err => {
-      log(`could not push: ${err.message}`);
+      log(`could not push: ${err.message}`, { level: 'warn', error: err });
       return false;
     })));
     return results.some(Boolean);
@@ -57,7 +57,7 @@ export function startNotifyServer({ notify, token, port, host = '0.0.0.0', origi
       if (!body || typeof body.title !== 'string' || !body.title.trim()) return answer(res, 400, { error: 'a JSON body with a title' });
       const { title, message = '', click, tags } = body;
       const delivered = await notify({ title, message: String(message), ...(ours(click) ? { click } : {}), ...(typeof tags === 'string' ? { tags } : {}) });
-      log(`notify from a job: ${delivered ? 'sent' : 'not sent'}`);
+      log(`notify from a job: ${delivered ? 'sent' : 'not sent'}`, { delivered, ...(delivered ? {} : { level: 'warn' }) });
       answer(res, 200, { delivered });
     });
   });

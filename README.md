@@ -620,6 +620,38 @@ events only for a new problem. A run that finds nothing new uses no tokens.
 What it cannot put right waits for a fix in git, which goose can propose in
 the chat with the same tools.
 
+## Logs
+
+Every pod writes one line per event to stdout, as JSON with the same fields
+everywhere, so a log store can filter by them:
+
+```json
+{"time":"2026-01-05T06:13:02.114Z","level":"info","component":"mcp-gateway","message":"read_thing: ok","gateway":"epost","tool":"read_thing","outcome":"ok","ms":212,"bytes":1840}
+```
+
+`time`, `level` (`info`, `warn` or `error`), `component` (the `aemtli`
+command) and `message` come first, then what the event is about: `recipe` and
+`run` in a job's pod, `gateway` and `tool` in a gateway, `method`, `path` and
+`status` in the model proxy, `ms` and `bytes` where something was measured,
+and `error` with its message, its `code` and its stack. On a terminal the
+lines are plain text; `LOG_FORMAT=json` or `LOG_FORMAT=text` chooses.
+
+A line never carries a secret, the text of a letter or a mail, or the value
+of a tool's argument. A gateway logs a call by its tool, how it went, how
+long it took and how many bytes came back. The model proxy logs a path
+without its query. A job's pod logs what the runner did. What the job writes
+with `ctx.log`, and why a run failed, stay in `run.log` and on the run's
+page. The logger is the backstop behind that: a field named like a secret is
+blanked, a field called `arguments`, `args`, `params` or `body` is reduced to
+its names and its size, and every string is searched for tokens, passwords
+and credentials in URLs, and cut.
+
+A third-party MCP server's own stderr is passed on, cut at 300 characters a
+line and searched the same way. What such a server prints is up to it.
+
+A gateway logs under `GATEWAY_NAME`, or under its pod's name without the
+suffixes Kubernetes adds: `aemtli-mcp-epost-7c9f8d6b5-x2x4q` is `epost`.
+
 ## Settings
 
 `aemtli web`:
@@ -652,8 +684,8 @@ the chat with the same tools.
 `GATEWAY_ACCOUNT` for a server with a login of its own: the tools that tell
 and renew it, as
 `{"status":{"tool":"verify-login"},"login":{"tool":"login","arguments":{"force":true}}}`.
-Every other variable passes through to the MCP server, which is how it gets
-its credentials.
+`GATEWAY_NAME` is the name it logs under (see Logs). Every other variable
+passes through to the MCP server, which is how it gets its credentials.
 
 `aemtli mcp-kanban`: `KANBAN_URL` (the byge board inside the cluster, e.g.
 `http://kanban.kanban.svc.cluster.local:17808`), and for byge's service
