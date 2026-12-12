@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { findProblems, redact, createCluster, createKubeApi, clusterTools, namespaces } from '../src/mcp/cluster.mjs';
+import { setImmediate } from 'node:timers';
+import { findProblems, findChurn, underChurn, redact, createCluster, createKubeApi, clusterTools, namespaces } from '../src/mcp/cluster.mjs';
 
 const NOW = Date.parse('2026-10-18T12:00:00Z');
 const ago = minutes => new Date(NOW - minutes * 60_000).toISOString();
@@ -367,10 +368,20 @@ test('the tools: names, which only read, and that each calls its method', async 
   const seen = [];
   const cluster = new Proxy({}, { get: (_, m) => async a => { seen.push([m, a]); return { m }; } });
   const tools = clusterTools(cluster);
-  assert.deepEqual(tools.map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events', 'cluster_restart', 'cluster_rerun', 'cluster_refresh', 'cluster_resync']);
-  assert.deepEqual(tools.filter(t => t.annotations.readOnlyHint).map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events']);
+  assert.deepEqual(tools.map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events', 'cluster_logs_search', 'cluster_restart', 'cluster_rerun', 'cluster_refresh', 'cluster_resync']);
+  assert.deepEqual(tools.filter(t => t.annotations.readOnlyHint).map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events', 'cluster_logs_search']);
   for (const t of tools) await t.run({ namespace: 'n' });
-  assert.deepEqual(seen.map(([m]) => m), ['health', 'logs', 'events', 'restart', 'rerun', 'refresh', 'resync']);
+  assert.deepEqual(seen.map(([m]) => m), ['health', 'logs', 'events', 'search', 'restart', 'rerun', 'refresh', 'resync']);
+  // What the caller hands back to cluster_health reaches it.
+  assert.deepEqual(seen[0][1], { namespace: 'n' });
+  assert.equal(tools[0].inputSchema.properties.seen.type, 'object');
+
+  // A cluster without a log store has no search, and the tool is not listed.
+  const { api } = fakeApi({});
+  const plain = createCluster({ api });
+  assert.equal(plain.search, undefined);
+  assert.ok(!clusterTools(plain).some(t => t.name === 'cluster_logs_search'));
+  assert.ok(clusterTools(createCluster({ api, logsUrl: 'http://logs.example:8080' })).some(t => t.name === 'cluster_logs_search'));
 });
 
 test('a read that meets an API server still warming up is asked again; a write and other errors are not', async () => {
@@ -468,4 +479,574 @@ test('the API client sends the token and the patch type, and says what the API r
   } finally {
     server.close();
   }
+});
+
+// --- what only shows over time ---
+
+test('an Argo CD app is a problem when it stays degraded or progressing, not for the moment a pod is replaced', () => {
+  const app = (name, health, minutes, sync = 'Synced') => ({
+    ...meta(name, 'argocd'),
+    status: { health: { status: health, ...(minutes === undefined ? {} : { lastTransitionTime: ago(minutes) }) }, sync: { status: sync } },
+  });
+  const problems = findProblems({ apps: [
+    app('blip', 'Degraded', 3),
+    app('edge', 'Degraded', 10),
+    app('stays', 'Degraded', 11),
+    app('gone', 'Missing', 11),
+    app('lost', 'Unknown', 11),
+    app('old-argo', 'Degraded'),
+    app('rolling', 'Progressing', 29),
+    app('rolling-edge', 'Progressing', 30),
+    app('stuck', 'Progressing', 31),
+    app('rolling-old-argo', 'Progressing'),
+    app('drifted', 'Healthy', 600, 'OutOfSync'),
+    app('blip-drifted', 'Degraded', 1, 'OutOfSync'),
+  ] }, NOW);
+  assert.deepEqual(problems.map(p => p.summary), [
+    'Argo CD app stays: Degraded, Synced',
+    'Argo CD app gone: Missing, Synced',
+    'Argo CD app lost: Unknown, Synced',
+    'Argo CD app old-argo: Degraded, Synced',
+    'Argo CD app stuck: Progressing for over 30 minutes, Synced',
+    'Argo CD app drifted: Healthy, OutOfSync',
+    'Argo CD app blip-drifted: Degraded, OutOfSync',
+  ]);
+  const by = Object.fromEntries(problems.map(p => [p.key, p]));
+  assert.equal(by['argo/stays'].since, ago(11), 'since when, for whoever says how long');
+  assert.equal('since' in by['argo/old-argo'], false);
+  assert.deepEqual(by['argo/stuck'].remedy, { action: 'refresh', namespace: 'argocd', app: 'stuck' });
+});
+
+test('a Deployment without a pod is a problem after five minutes, not while one pod is replaced', () => {
+  const dep = (name, minutes) => ({
+    ...meta(name, 'apps'), spec: { replicas: 1 },
+    status: { readyReplicas: 0, conditions: [{ type: 'Available', status: 'False', ...(minutes === undefined ? {} : { lastTransitionTime: ago(minutes) }) }] },
+  });
+  assert.deepEqual(
+    findProblems({ deployments: [dep('moving', 2), dep('edge', 5), dep('down', 6), dep('undated')] }, NOW).map(p => p.key),
+    ['deployment/apps/down', 'deployment/apps/undated'],
+  );
+});
+
+test('a CronJob problem says why Kubernetes gave up, when the last good run was and how many are missing since', () => {
+  const cron = (name, schedule, lastSuccessfulTime, extra = {}) => ({
+    ...meta(name, 'chores', extra), spec: { schedule }, status: lastSuccessfulTime ? { lastSuccessfulTime } : {},
+  });
+  const failed = (name, of, created, reason, startTime) => ({
+    ...meta(name, 'chores', { creationTimestamp: created, ownerReferences: [{ kind: 'CronJob', name: of }] }),
+    status: { ...(startTime ? { startTime } : {}), conditions: [{ type: 'Failed', status: 'True', ...(reason ? { reason, message: `because ${reason}` } : {}) }] },
+  });
+  const by = Object.fromEntries(findProblems({
+    cronJobs: [
+      // NOW is 2026-10-18 12:00 UTC: three nights went by since the last good one.
+      cron('nightly', '10 2 * * *', '2026-10-15T02:10:49Z'),
+      cron('said-so', '10 2 * * *', '2026-10-17T02:10:49Z'),
+      cron('never', '10 2 * * *', undefined, { creationTimestamp: '2026-10-16T09:00:00Z' }),
+      cron('late', '0 * * * *', '2026-10-18T07:00:40Z'),
+      cron('often', '*/5 * * * *', undefined, { creationTimestamp: '2026-10-17T00:00:00Z' }),
+    ],
+    jobs: [
+      failed('nightly-3', 'nightly', '2026-10-18T02:10:00Z', 'BackoffLimitExceeded', '2026-10-18T02:10:01Z'),
+      failed('nightly-2', 'nightly', '2026-10-17T02:10:00Z', 'BackoffLimitExceeded'),
+      failed('said-so-2', 'said-so', '2026-10-18T02:10:00Z', 'PodFailurePolicy'),
+      failed('never-1', 'never', '2026-10-18T02:10:00Z'),
+    ],
+  }, NOW).map(p => [p.name, p]));
+
+  assert.deepEqual([by.nightly].map(p => p.key), ['cronjob/chores/nightly']);
+  const nightly = { ...by.nightly };
+  delete nightly.key;
+  assert.deepEqual(nightly, {
+    kind: 'CronJob', namespace: 'chores', name: 'nightly', job: 'nightly-3',
+    summary: 'CronJob chores/nightly: the last 2 runs failed (because BackoffLimitExceeded)',
+    failedRuns: 2, reason: 'BackoffLimitExceeded', startedAt: '2026-10-18T02:10:01Z',
+    lastSuccess: '2026-10-15T02:10:49Z', missedRuns: 3,
+    remedy: { action: 'rerun', namespace: 'chores', cronjob: 'nightly' },
+  });
+  // A pod that ended with a code the Job's policy names: the chore failed and said so.
+  assert.deepEqual([by['said-so'].reason, by['said-so'].missedRuns, by['said-so'].startedAt], ['PodFailurePolicy', 1, '2026-10-18T02:10:00Z']);
+  // Never a good run: nothing to name, and the runs count from its birth.
+  assert.deepEqual(['reason' in by.never, 'lastSuccess' in by.never, by.never.missedRuns], [false, false, 2]);
+  // Not failed, only missing: the same two facts.
+  assert.deepEqual([by.late.lastSuccess, by.late.missedRuns, 'job' in by.late], ['2026-10-18T07:00:40Z', 3, false]);
+  // Counted up to a hundred, which says "long" well enough.
+  assert.equal(by.often.missedRuns, 100);
+});
+
+const set = (name, deployment, minutesAgo, at = NOW) => ({
+  metadata: { name, namespace: 'apps', creationTimestamp: new Date(at - minutesAgo * 60_000).toISOString(), ownerReferences: [{ kind: 'Deployment', name: deployment }] },
+});
+/** A pod of a workload, made `minutes` after NOW (before it when negative). */
+const made = (name, owner, minutes, { revision, taken, deleting, phase = 'Running', namespace = 'apps' } = {}) => ({
+  metadata: {
+    name, namespace, creationTimestamp: new Date(NOW + minutes * 60_000).toISOString(),
+    ownerReferences: owner ? [{ kind: owner[0], name: owner[1], controller: true }] : undefined,
+    ...(revision ? { labels: { 'controller-revision-hash': revision } } : {}),
+    ...(deleting ? { deletionTimestamp: new Date(NOW).toISOString() } : {}),
+  },
+  status: { phase, ...(taken ? { conditions: [{ type: 'DisruptionTarget', status: 'True', reason: taken }] } : {}) },
+});
+const after = minutes => NOW + minutes * 60_000;
+/** What the watch does between two looks: keep the memory as JSON. */
+const kept = seen => JSON.parse(JSON.stringify(seen));
+
+test('pods of one workload replaced again and again are churn, counted across looks through the memory handed back', () => {
+  const replicaSets = [set('web-7f', 'web', 60 * 24)];
+  const web = ['ReplicaSet', 'web-7f'];
+  // Three looks ten minutes apart, and each finds another pod where the last one was.
+  let look = findChurn({ pods: [made('web-7f-a', web, -5)], replicaSets }, undefined, NOW);
+  assert.deepEqual(look.problems, []);
+  assert.deepEqual(look.seen, { 'apps/Deployment/web@web-7f': { born: NOW - 24 * 60 * 60_000, size: 1, pods: { [`web-7f-a@${after(-5)}`]: after(-5) } } });
+  look = findChurn({ pods: [made('web-7f-b', web, 7)], replicaSets }, kept(look.seen), after(10));
+  assert.deepEqual(look.problems, []);
+  look = findChurn({ pods: [made('web-7f-c', web, 18, { taken: 'EvictionByEvictionAPI' })], replicaSets }, kept(look.seen), after(20));
+  assert.deepEqual(look.problems, [{
+    key: 'churn/apps/Deployment/web', kind: 'Deployment', namespace: 'apps', name: 'web',
+    summary: 'Deployment apps/web: its pods keep being replaced (3 in the last hour)',
+    replaced: 3, reasons: ['EvictionByEvictionAPI'],
+  }]);
+  assert.equal(look.moved.get('apps/Deployment/web'), 3);
+
+  // The same look without the memory sees one young pod and nothing in it.
+  assert.deepEqual(findChurn({ pods: [made('web-7f-c', web, 18)], replicaSets }, undefined, after(20)).problems, []);
+
+  // The reason a pod gave stays known after the pod is gone, as long as the churn lasts.
+  look = findChurn({ pods: [made('web-7f-d', web, 28)], replicaSets }, kept(look.seen), after(30));
+  assert.deepEqual([look.problems[0].replaced, look.problems[0].reasons], [4, ['EvictionByEvictionAPI']]);
+
+  // An hour of quiet later the pods are old, the problem is gone and so is the memory.
+  look = findChurn({ pods: [made('web-7f-d', web, 28)], replicaSets }, kept(look.seen), after(89));
+  assert.deepEqual([look.problems, look.seen], [[], {}]);
+  // A pod made exactly an hour ago is out, one made a second later is in.
+  const edge = findChurn({ pods: [made('web-7f-e', web, -60), made('web-7f-f', web, -59.99)], replicaSets }, undefined, NOW);
+  assert.deepEqual(Object.keys(edge.seen['apps/Deployment/web@web-7f'].pods), [`web-7f-f@${after(-59.99)}`]);
+  // One second earlier the youngest pod still counted.
+  const before = findChurn({ pods: [], replicaSets }, { 'apps/Deployment/web@web-7f': { born: 0, size: 1, pods: { 'p@1': NOW - 60 * 60_000 + 1000, 'q@2': NOW - 60 * 60_000 } } }, NOW);
+  assert.deepEqual(Object.keys(before.seen['apps/Deployment/web@web-7f'].pods), ['p@1']);
+});
+
+test('a rollout is not churn: pods of a new pod template count from the workload\'s size up', () => {
+  const api = ['ReplicaSet', 'api-new'];
+  // Three pods of a template made ten minutes ago, for a Deployment of three.
+  const rollout = findChurn({ pods: [made('api-new-a', api, -9), made('api-new-b', api, -8), made('api-new-c', api, -7)], replicaSets: [set('api-new', 'api', 10)] }, undefined, NOW);
+  assert.deepEqual(rollout.problems, []);
+  assert.equal(rollout.moved.get('apps/Deployment/api'), 0);
+
+  // Three deploys of one pod in an hour are three rollouts.
+  const one = ['a', 'b', 'c'].map(x => set(`one-${x}`, 'one', 50));
+  let look = findChurn({ pods: [made('one-a-1', ['ReplicaSet', 'one-a'], -40)], replicaSets: one }, undefined, NOW);
+  look = findChurn({ pods: [made('one-b-1', ['ReplicaSet', 'one-b'], -20)], replicaSets: one }, kept(look.seen), NOW);
+  look = findChurn({ pods: [made('one-c-1', ['ReplicaSet', 'one-c'], -2)], replicaSets: one }, kept(look.seen), NOW);
+  assert.deepEqual([look.problems, look.moved.get('apps/Deployment/one')], [[], 0]);
+
+  // A new template whose pods are then taken again and again is both: the
+  // first pod is the rollout, the next three are not.
+  const pods = ['a', 'b', 'c', 'd'].map((x, i) => made(`one-c-${x}`, ['ReplicaSet', 'one-c'], -30 + i * 5, { deleting: i < 3 }));
+  const both = findChurn({ pods, replicaSets: one }, undefined, NOW);
+  assert.deepEqual(both.problems.map(p => [p.key, p.replaced]), [['churn/apps/Deployment/one', 3]]);
+  assert.deepEqual(findChurn({ pods: pods.slice(1), replicaSets: one }, undefined, NOW).problems, [], 'two are not yet churn');
+});
+
+test('churn is measured against the size of the workload: more than twice its pods in an hour', () => {
+  const replicaSets = [set('big-5c', 'big', 60 * 24)];
+  const big = ['ReplicaSet', 'big-5c'];
+  const pods = n => Array.from({ length: n }, (_, i) => made(`big-5c-${i}`, big, -50 + i, { deleting: i >= 3 }));
+  // Three pods, and three of them replaced twice: a node drained twice does that.
+  assert.deepEqual(findChurn({ pods: pods(6), replicaSets }, undefined, NOW).problems, []);
+  const seven = findChurn({ pods: pods(7), replicaSets }, undefined, NOW);
+  assert.deepEqual(seven.problems.map(p => p.summary), ['Deployment apps/big: its pods keep being replaced (7 in the last hour)']);
+  // The size is what the workload has now; when it has nothing for a moment, what it had last.
+  const none = findChurn({ pods: [], replicaSets }, kept(seven.seen), after(1));
+  assert.equal(none.seen['apps/Deployment/big@big-5c'].size, 3);
+  assert.deepEqual(none.problems.map(p => p.replaced), [7]);
+  // A pod that ended does not count as one it has, but as one that was there.
+  const ended = findChurn({ pods: [made('big-5c-x', big, -3, { phase: 'Failed' }), made('big-5c-y', big, -2, { phase: 'Succeeded' }), made('big-5c-z', big, -1)], replicaSets }, undefined, NOW);
+  assert.deepEqual([ended.seen['apps/Deployment/big@big-5c'].size, ended.moved.get('apps/Deployment/big')], [1, 3]);
+});
+
+test('a StatefulSet\'s pod counts each time it is made again, and a DaemonSet\'s template is as old as its oldest pod', () => {
+  const db = ['StatefulSet', 'db'];
+  let look = { seen: undefined };
+  const counts = [];
+  for (const minute of [-40, -30, -20, -10]) {
+    look = findChurn({ pods: [made('db-0', db, minute, { revision: 'db-6c9' })] }, look.seen && kept(look.seen), NOW);
+    counts.push(look.moved.get('apps/StatefulSet/db'));
+  }
+  // Nothing says how old its pod template is, so the first new pod could be a rollout.
+  assert.deepEqual(counts, [0, 1, 2, 3]);
+  assert.deepEqual(look.problems.map(p => p.key), ['churn/apps/StatefulSet/db']);
+  assert.deepEqual(Object.keys(look.seen), ['apps/StatefulSet/db@db-6c9']);
+
+  // One pod of an agent on four nodes is taken three times; its siblings are
+  // old, so the template is, and nine would be churn for four pods.
+  const agent = ['DaemonSet', 'agent'];
+  const nodes = ['a', 'b', 'c'].map(x => made(`agent-${x}`, agent, -60 * 24, { revision: '5d' }));
+  const moving = ['x', 'y', 'z'].map((x, i) => made(`agent-${x}`, agent, -30 + i * 10, { revision: '5d', deleting: i < 2 }));
+  const daemon = findChurn({ pods: [...nodes, ...moving] }, undefined, NOW);
+  assert.deepEqual([daemon.problems, daemon.moved.get('apps/DaemonSet/agent'), daemon.seen['apps/DaemonSet/agent@5d'].size], [[], 3, 4]);
+  // A new revision on every node is its rollout.
+  const rolled = findChurn({ pods: ['a', 'b', 'c', 'd'].map(x => made(`agent-${x}`, agent, -5, { revision: '6e' })) }, undefined, NOW);
+  assert.equal(rolled.moved.get('apps/DaemonSet/agent'), 0);
+  // A pod without the label is still its workload's.
+  assert.deepEqual(Object.keys(findChurn({ pods: [made('db-0', db, -1)] }, undefined, NOW).seen), ['apps/StatefulSet/db@']);
+});
+
+test('what is no workload is not counted, and a memory that is not one is not believed', () => {
+  const replicaSets = [set('web-7f', 'web', 60 * 24), { metadata: { name: 'bare-1', namespace: 'apps', creationTimestamp: ago(600) } }];
+  const pods = [
+    made('job-pod', ['Job', 'backup-1'], -1),
+    made('alone', null, -1),
+    made('bare-1-a', ['ReplicaSet', 'bare-1'], -1),
+    made('orphan', ['ReplicaSet', 'not-listed'], -1),
+    { ...made('undated', ['ReplicaSet', 'web-7f'], -1), metadata: { name: 'undated', namespace: 'apps', ownerReferences: [{ kind: 'ReplicaSet', name: 'web-7f', controller: true }] } },
+    made('web-7f-later', ['ReplicaSet', 'web-7f'], 5),
+    made('db-0', ['StatefulSet', 'db'], -1, { revision: 'not a revision' }),
+    made('web-7f-odd', ['ReplicaSet', 'web-7f'], -1, { taken: 'not a reason!' }),
+  ];
+  const look = findChurn({ pods, replicaSets }, undefined, NOW);
+  // Only the last one is a pod of a workload made within the hour; a pod from after "now" is not counted, a reason that is none is not kept.
+  assert.deepEqual(look.seen, { 'apps/Deployment/web@web-7f': { born: NOW - 24 * 60 * 60_000, size: 2, pods: { [`web-7f-odd@${after(-1)}`]: after(-1) } } });
+
+  for (const junk of ['a string', 7, null, [{ pods: {} }], true]) assert.deepEqual(findChurn({}, junk, NOW).seen, {});
+  const t = NOW - 1000;
+  const believed = findChurn({}, {
+    'apps/Deployment/web@web-7f': {
+      born: 'yesterday', size: -1,
+      pods: { 'p@1': t, 'future@2': NOW + 5, 'old@3': NOW - 2 * 60 * 60_000, 'text@4': 'soon', [`${'x'.repeat(401)}`]: t },
+      why: ['Fine', 'not fine!', 7, 'A', 'B', 'C', 'D'],
+    },
+    'apps/Deployment/big@big-5c': { born: 5, size: 3.5, pods: { 'q@1': t }, why: 'none' },
+    'apps/Deployment/huge@x': { size: 1001, pods: { 'q@1': t } },
+    '../../etc/passwd@x': { pods: { 'q@1': t } },
+    'apps/Job/backup@x': { pods: { 'q@1': t } },
+    'apps/Deployment/nothing@x': null,
+    'apps/Deployment/text@x': 'pods',
+    'apps/Deployment/empty@x': { pods: {} },
+    'apps/Deployment/list@x': { pods: ['q@1'] },
+    'apps/Deployment/none@x': {},
+  }, NOW);
+  assert.deepEqual(believed.seen, {
+    'apps/Deployment/web@web-7f': { born: null, size: 1, pods: { 'p@1': t }, why: ['Fine', 'A', 'B', 'C'] },
+    'apps/Deployment/big@big-5c': { born: 5, size: 1, pods: { 'q@1': t } },
+    'apps/Deployment/huge@x': { born: null, size: 1, pods: { 'q@1': t } },
+  });
+  // A template of unknown age is taken for a new one: one pod of it is no replacement.
+  assert.equal(believed.moved.get('apps/Deployment/web'), 0);
+
+  // The memory has an end: so many workloads, so many pods of each, so many in all.
+  const many = Object.fromEntries(Array.from({ length: 450 }, (_, i) => [`apps/Deployment/w${i}@r`, { born: 0, size: 1, pods: Object.fromEntries(Array.from({ length: 50 }, (_, j) => [`p${j}@1`, t])) }]));
+  const bounded = findChurn({}, many, NOW).seen;
+  const sizes = Object.values(bounded).map(g => Object.keys(g.pods).length);
+  assert.ok(sizes.every(n => n === 40), 'forty pods of a workload at most');
+  assert.equal(sizes.length, 50, 'and two thousand in all');
+  // A workload that is in the cluster and has fifty new pods is counted, and remembered up to forty.
+  const live = findChurn({ pods: Array.from({ length: 50 }, (_, i) => made(`web-7f-${i}`, ['ReplicaSet', 'web-7f'], -1)), replicaSets }, undefined, NOW);
+  assert.equal(Object.keys(live.seen['apps/Deployment/web@web-7f'].pods).length, 40);
+});
+
+/** A workload of one pod that was replaced `times` times, as one look shows it. */
+const churning = (name, times) => ({
+  replicaSets: [set(`${name}-1`, name, 60 * 24)],
+  pods: Array.from({ length: times }, (_, i) => made(`${name}-1-${i}`, ['ReplicaSet', `${name}-1`], -30 + i, { deleting: i > 0 })),
+});
+const together = (...parts) => ({ pods: parts.flatMap(p => p.pods), replicaSets: parts.flatMap(p => p.replicaSets) });
+
+test('three workloads churning at once are one problem of the cluster, and each of them a detail under it', () => {
+  const two = findChurn(together(churning('a', 3), churning('b', 4), churning('calm', 2)), undefined, NOW);
+  assert.deepEqual(two.problems.map(p => [p.key, p.under]), [['churn/apps/Deployment/a', undefined], ['churn/apps/Deployment/b', undefined]]);
+
+  const three = findChurn(together(churning('b', 4), churning('c', 5), churning('a', 3), churning('calm', 2)), undefined, NOW);
+  assert.deepEqual(three.problems[0], {
+    key: 'churn/cluster', kind: 'Cluster', name: 'cluster',
+    summary: 'Cluster: the pods of 3 workloads keep being replaced (12 in the last hour)', replaced: 12, workloads: 3,
+  });
+  assert.deepEqual(three.problems.slice(1).map(p => [p.key, p.under, p.replaced]), [
+    ['churn/apps/Deployment/a', 'churn/cluster', 3], ['churn/apps/Deployment/b', 'churn/cluster', 4], ['churn/apps/Deployment/c', 'churn/cluster', 5],
+  ]);
+});
+
+test('churn explains a Deployment without a pod, and nothing else', () => {
+  const down = name => ({ key: `deployment/apps/${name}`, kind: 'Deployment', namespace: 'apps', name, summary: `Deployment apps/${name}: 0 of 1 ready` });
+  const crash = { key: 'pod/apps/Deployment/a', kind: 'Deployment', namespace: 'apps', name: 'a', pod: 'a-1-9', summary: 'Deployment apps/a: CrashLoopBackOff' };
+  const problems = [down('a'), down('calm'), down('still'), crash];
+
+  const one = findChurn(together(churning('a', 3), churning('calm', 2)), undefined, NOW);
+  assert.deepEqual(underChurn(problems, one), [{ ...down('a'), under: 'churn/apps/Deployment/a' }, down('calm'), down('still'), crash]);
+
+  // While the whole cluster churns, a Deployment one of whose pods was taken
+  // is explained too; one whose pods nobody touched is down for its own reason.
+  const rolled = { replicaSets: [set('rolled-2', 'rolled', 5)], pods: [made('rolled-2-a', ['ReplicaSet', 'rolled-2'], -4)] };
+  const all = findChurn(together(churning('a', 3), churning('b', 3), churning('c', 3), churning('calm', 2), churning('still', 0), rolled), undefined, NOW);
+  assert.deepEqual(underChurn(problems, all).map(p => p.under), ['churn/apps/Deployment/a', 'churn/cluster', undefined, undefined]);
+  // A rollout is no pod that was taken.
+  assert.deepEqual(underChurn([down('rolled')], all), [down('rolled')]);
+
+  // Without churn nothing is touched.
+  const quiet = findChurn(together(churning('calm', 2)), undefined, NOW);
+  assert.equal(underChurn(problems, quiet), problems);
+});
+
+test('health hands out its memory, takes it back, and so sees the churn no single look shows', async () => {
+  const lists = { pods: [], deployments: [] };
+  let at = NOW;
+  const { api } = fakeApi({
+    'GET /apis/apps/v1/deployments': () => ({ items: lists.deployments }),
+    'GET /apis/apps/v1/replicasets': { items: [set('web-7f', 'web', 60 * 24)] },
+    'GET /api/v1/pods': () => ({ items: lists.pods }),
+    'GET /apis/batch/v1/cronjobs': { items: [] },
+    'GET /apis/batch/v1/jobs': { items: [] },
+    'GET /api/v1/nodes': { items: [] },
+  });
+  const cluster = createCluster({ api, now: () => new Date(at) });
+  const tool = clusterTools(cluster).find(t => t.name === 'cluster_health');
+
+  lists.pods = [made('web-7f-a', ['ReplicaSet', 'web-7f'], -5)];
+  let answer = await tool.run({});
+  assert.deepEqual([answer.problems, Object.keys(answer.seen)], [[], ['apps/Deployment/web@web-7f']]);
+  assert.equal('moved' in answer, false);
+
+  at = after(10);
+  lists.pods = [made('web-7f-b', ['ReplicaSet', 'web-7f'], 7)];
+  answer = await tool.run({ seen: kept(answer.seen) });
+  assert.deepEqual(answer.problems, []);
+
+  // The third pod in twenty minutes, and the Deployment has been without one for six.
+  at = after(20);
+  lists.pods = [made('web-7f-c', ['ReplicaSet', 'web-7f'], 18)];
+  lists.deployments = [{ ...meta('web', 'apps'), spec: { replicas: 1 }, status: { readyReplicas: 0, conditions: [{ type: 'Available', status: 'False', lastTransitionTime: new Date(after(14)).toISOString() }] } }];
+  answer = await tool.run({ seen: kept(answer.seen) });
+  assert.deepEqual(answer.problems.map(p => [p.key, p.under]), [['deployment/apps/web', 'churn/apps/Deployment/web'], ['churn/apps/Deployment/web', undefined]]);
+
+  // Asked without the memory, the same cluster shows a Deployment that is down and no more.
+  assert.deepEqual((await cluster.health()).problems.map(p => [p.key, p.under]), [['deployment/apps/web', undefined]]);
+});
+
+// --- the log store ---
+
+/**
+ * A log store that speaks the part of VictoriaLogs' query API the search
+ * uses: a form POST to /select/logsql/query, answered with one JSON object a
+ * line. `answer` gets the form and returns the rows, or a status and a text.
+ */
+async function fakeStore(answer) {
+  const asked = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', d => { body += d; });
+    req.on('end', () => {
+      const form = Object.fromEntries(new URLSearchParams(body));
+      asked.push({ method: req.method, path: req.url, type: req.headers['content-type'], form });
+      const out = answer(form, req);
+      if (out.redirect) return res.writeHead(302, { location: out.redirect }).end();
+      if (out.status) return res.writeHead(out.status, { 'content-type': 'text/plain' }).end(out.text ?? '');
+      res.writeHead(200, { 'content-type': 'application/stream+json' });
+      // A store that never stops sending, until the caller hangs up.
+      if (out.endless) {
+        const more = () => { if (!res.destroyed) res.write(out.endless, () => setImmediate(more)); };
+        return more();
+      }
+      res.end(out.raw ?? out.map(row => `${JSON.stringify(row)}\n`).join(''));
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  return { asked, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) };
+}
+const searching = (store, extra = {}) => createCluster({ api: fakeApi({}).api, now: () => new Date(NOW), logNamespaces: namespaces('aemtli,backup'), logsUrl: store.url, ...extra });
+
+test('a log search asks the store for one namespace and a bounded time, and hands out the lines oldest first, blanked', async () => {
+  // Built at run time, so the repository's own secret scans do not take it for a real one.
+  const token = `ghp_${'a1'.repeat(18)}`;
+  const store = await fakeStore(() => [
+    { _time: '2026-10-18T11:59:58.5Z', _msg: 'third', pod: 'web-1', container: 'web', namespace: 'aemtli', node: 'pi' },
+    { _time: '2026-10-18T11:59:58Z', _msg: `second, with password=hunter2 and ${token}`, pod: 'web-1' },
+    { _time: '2026-10-18T11:59:58.123456789Z', _msg: 'between', pod: 'web-1' },
+    { _time: '2026-10-18T11:20:00Z', _msg: 'first' },
+  ]);
+  try {
+    const cluster = searching(store);
+    const found = await cluster.search({ namespace: 'aemtli', query: 'error or "connection refused"' });
+    assert.deepEqual(found, {
+      namespace: 'aemtli', from: '2026-10-18T11:00:00.000Z', to: '2026-10-18T12:00:00.000Z',
+      lines: [
+        { time: '2026-10-18T11:20:00Z', line: 'first' },
+        { time: '2026-10-18T11:59:58Z', pod: 'web-1', line: 'second, with password=[blanked] and [a token, blanked]' },
+        { time: '2026-10-18T11:59:58.123456789Z', pod: 'web-1', line: 'between' },
+        { time: '2026-10-18T11:59:58.5Z', pod: 'web-1', container: 'web', line: 'third' },
+      ],
+    });
+    // The namespace is not in the query, where a query could talk its way
+    // around it: the store gets it as a filter of its own.
+    assert.deepEqual(store.asked, [{
+      method: 'POST', path: '/select/logsql/query', type: 'application/x-www-form-urlencoded',
+      form: {
+        query: 'error or "connection refused"', start: '2026-10-18T11:00:00.000Z', end: '2026-10-18T12:00:00.000Z',
+        limit: '100', timeout: '20s', extra_filters: '{"namespace":"aemtli"}',
+      },
+    }]);
+
+    // A time range of the caller's, everything in it, and a store that names the namespace otherwise.
+    const other = searching({ ...store, url: `${store.url}/logs/` }, { logsNamespaceField: 'kubernetes.namespace_name' });
+    await other.search({ namespace: 'backup', start: '2026-10-17T12:00:00Z', end: '2026-10-18T12:00:00Z', limit: 200 });
+    assert.equal(store.asked[1].path, '/logs/select/logsql/query');
+    assert.deepEqual(store.asked[1].form, {
+      query: '*', start: '2026-10-17T12:00:00.000Z', end: '2026-10-18T12:00:00.000Z',
+      limit: '200', timeout: '20s', extra_filters: '{"kubernetes.namespace_name":"backup"}',
+    });
+    // An end alone looks back an hour from it.
+    await cluster.search({ namespace: 'aemtli', end: '2026-10-18T03:00:00Z' });
+    assert.deepEqual([store.asked[2].form.start, store.asked[2].form.end], ['2026-10-18T02:00:00.000Z', '2026-10-18T03:00:00.000Z']);
+
+    // Through the tool, as the watch calls it.
+    const tool = clusterTools(cluster).find(t => t.name === 'cluster_logs_search');
+    assert.equal(tool.annotations.readOnlyHint, true);
+    assert.deepEqual(tool.inputSchema.required, ['namespace']);
+    assert.equal((await tool.run({ namespace: 'aemtli', query: 'first' })).lines.length, 4);
+  } finally {
+    await store.close();
+  }
+});
+
+test('a log search refuses what it may not read or cannot bound, before it asks the store', async () => {
+  const store = await fakeStore(() => []);
+  try {
+    const cluster = searching(store);
+    const refused = [
+      [{ namespace: 'external-secrets' }, /searching logs is not allowed in namespace external-secrets \(allowed: aemtli, backup\)/, 403],
+      [{ namespace: 'aemtli" or namespace:"argocd' }, /namespace is not a Kubernetes name/, 400],
+      [{}, /namespace is not a Kubernetes name/, 400],
+      [{ namespace: 'aemtli', query: '' }, /query is LogsQL/, 400],
+      [{ namespace: 'aemtli', query: '   ' }, /query is LogsQL/, 400],
+      [{ namespace: 'aemtli', query: 'x'.repeat(1001) }, /up to 1000 characters/, 400],
+      [{ namespace: 'aemtli', query: ['*'] }, /query is LogsQL/, 400],
+      [{ namespace: 'aemtli', limit: 0 }, /limit is a whole number from 1 to 200/, 400],
+      [{ namespace: 'aemtli', limit: 201 }, /limit is a whole number from 1 to 200/, 400],
+      [{ namespace: 'aemtli', limit: 1.5 }, /limit is a whole number/, 400],
+      [{ namespace: 'aemtli', limit: '5' }, /limit is a whole number/, 400],
+      [{ namespace: 'aemtli', start: 'yesterday' }, /start is a time such as/, 400],
+      [{ namespace: 'aemtli', end: 'soon' }, /end is a time such as/, 400],
+      [{ namespace: 'aemtli', start: 2026 }, /start is a time such as/, 400],
+      [{ namespace: 'aemtli', start: '2026-10-18T12:00:00Z', end: '2026-10-18T11:00:00Z' }, /start is before end/, 400],
+      [{ namespace: 'aemtli', start: '2026-10-18T11:00:00Z', end: '2026-10-18T11:00:00Z' }, /start is before end/, 400],
+      [{ namespace: 'aemtli', start: '2026-10-17T11:59:59Z' }, /24 hours at most/, 400],
+      [{ namespace: 'aemtli', start: '2026-10-01T00:00:00Z', end: '2026-10-03T00:00:00Z' }, /24 hours at most/, 400],
+    ];
+    for (const [args, message, status] of refused) {
+      await assert.rejects(() => cluster.search(args), err => message.test(err.message) && err.status === status, JSON.stringify(args).slice(0, 80));
+    }
+    assert.deepEqual(store.asked, [], 'the store was never asked');
+    // Exactly a day is allowed.
+    await cluster.search({ namespace: 'aemtli', start: '2026-10-17T12:00:00Z' });
+    assert.equal(store.asked.length, 1);
+    // Without a list of namespaces there is nothing to search.
+    await assert.rejects(() => createCluster({ api: fakeApi({}).api, logsUrl: store.url }).search({ namespace: 'aemtli' }), /allowed: none/);
+  } finally {
+    await store.close();
+  }
+
+  // An address that is none, or that carries a password, is refused when the server starts.
+  const api = fakeApi({}).api;
+  const withPassword = ['http://', ['reader', 'word'].join(':'), '@', 'logs.example:8080'].join('');
+  for (const logsUrl of ['logs.example:8080', 'not an address', 'ftp://logs.example', 'file:///var/log', withPassword]) {
+    assert.throws(() => createCluster({ api, logsUrl }), /CLUSTER_LOGS_URL is/, logsUrl.slice(0, 12));
+  }
+  assert.throws(() => createCluster({ api, logsUrl: 'http://logs.example', logsNamespaceField: 'namespace" or "x' }), /CLUSTER_LOGS_NAMESPACE_FIELD is not a field name/);
+  assert.doesNotThrow(() => createCluster({ api, logsNamespaceField: 'not checked without a store!' }));
+});
+
+test('a log search returns the newest 200 lines and 64 KB at most, each line cut after it was blanked', async () => {
+  const second = i => new Date(NOW - (1000 - i) * 1000).toISOString();
+  let rows = Array.from({ length: 300 }, (_, i) => ({ _time: second(i), _msg: `line ${i}` }));
+  const store = await fakeStore(() => rows);
+  try {
+    const cluster = searching(store);
+    // A store that returns more than was asked for is cut all the same.
+    const few = await cluster.search({ namespace: 'aemtli', limit: 5 });
+    assert.deepEqual(few.lines.map(l => l.line), ['line 295', 'line 296', 'line 297', 'line 298', 'line 299']);
+    assert.equal(few.cut, 'the newest 5 of the 300 the store returned');
+    const most = await cluster.search({ namespace: 'aemtli', limit: 200 });
+    assert.deepEqual([most.lines.length, most.lines[0].line, most.lines.at(-1).line], [200, 'line 100', 'line 299']);
+    rows = rows.slice(0, 5);
+    assert.equal('cut' in await cluster.search({ namespace: 'aemtli', limit: 5 }), false, 'nothing was cut, nothing is said');
+
+    // Long lines: each is cut to 2000 characters, and the answer to 64 KB.
+    rows = Array.from({ length: 150 }, (_, i) => ({ _time: second(i), _msg: `${String(i).padStart(3, '0')} ${'x'.repeat(5000)}` }));
+    const long = await cluster.search({ namespace: 'aemtli', limit: 200 });
+    assert.ok(long.lines.every(l => l.line.length === 2000));
+    assert.ok(Buffer.byteLength(JSON.stringify(long.lines)) <= 64 * 1024, 'within 64 KB');
+    assert.ok(long.lines.length >= 30 && long.lines.length < 35, `${long.lines.length} lines of 2 KB fit`);
+    assert.equal(long.lines.at(-1).line.slice(0, 3), '149', 'and they are the newest');
+    assert.equal(long.cut, `the newest ${long.lines.length} of the 150 the store returned`);
+
+    // A token that the cut would halve is blanked before, not left as a half no pattern knows.
+    const jwt = ['eyJ' + 'a'.repeat(20), 'b'.repeat(30), 'c'.repeat(30)].join('.');
+    rows = [{ _time: second(1), _msg: `${'y'.repeat(1970)} ${jwt} end` }];
+    const [halved] = (await cluster.search({ namespace: 'aemtli' })).lines;
+    assert.equal(halved.line.length, 1991);
+    assert.ok(halved.line.endsWith(' [a JWT, blanked] end') && !halved.line.includes('eyJ'));
+
+    // A pod and a container are names, and cut as such.
+    rows = [{ _time: second(1), _msg: 'm', pod: 'p'.repeat(300), container: 'c'.repeat(300) }];
+    const [named] = (await cluster.search({ namespace: 'aemtli' })).lines;
+    assert.deepEqual([named.pod.length, named.container.length], [253, 253]);
+  } finally {
+    await store.close();
+  }
+});
+
+test('a log search that counts returns the rows as the query ordered them', async () => {
+  const token = `ghp_${'b2'.repeat(18)}`;
+  const store = await fakeStore(() => [
+    { pod: 'web-1', 'count(*)': '31' },
+    { pod: 'gateway-2', 'count(*)': '20' },
+    { pod: `odd ${token}`, 'count(*)': '1' },
+  ]);
+  try {
+    const found = await searching(store).search({ namespace: 'aemtli', query: 'error | stats by (pod) count() | sort by (count(*)) desc' });
+    assert.deepEqual(found.lines, [
+      { time: '', row: '{"pod":"web-1","count(*)":"31"}' },
+      { time: '', row: '{"pod":"gateway-2","count(*)":"20"}' },
+      { time: '', row: '{"pod":"odd [a token, blanked]","count(*)":"1"}' },
+    ]);
+    const first = await searching(store).search({ namespace: 'aemtli', limit: 2 });
+    assert.deepEqual([first.lines.map(l => l.row.slice(8, 13)), first.cut], [['web-1', 'gatew'], 'the first 2 of the 3 the store returned']);
+  } finally {
+    await store.close();
+  }
+});
+
+test('a log store that refuses, breaks, sends rubbish or sends too much does not take the search with it', async () => {
+  const token = `ghp_${'c3'.repeat(18)}`;
+  let answer = () => ({ status: 400, text: `cannot parse query [err |]: unexpected end\n  of query; token=${token} ${'z'.repeat(5000)}` });
+  const store = await fakeStore((form, req) => answer(form, req));
+  try {
+    const cluster = searching(store);
+    // What the store says about a query helps to write a better one; blanked and cut.
+    const refusal = await cluster.search({ namespace: 'aemtli', query: 'err |' }).catch(err => err);
+    assert.equal(refusal.status, 400);
+    assert.match(refusal.message, /^the log store answered 400: cannot parse query \[err \|\]: unexpected end of query; token=\[blanked\] z+$/);
+    assert.equal(refusal.message.length, 'the log store answered 400: '.length + 300);
+    answer = () => ({ status: 503 });
+    await assert.rejects(() => cluster.search({ namespace: 'aemtli' }), err => err.message === 'the log store answered 503' && err.status === 502);
+    // A store that sends the caller elsewhere is not followed there, though
+    // lines would be waiting.
+    answer = (form, req) => (req.url === '/elsewhere' ? [{ _time: '2026-10-18T11:00:00Z', _msg: 'from elsewhere' }] : { redirect: '/elsewhere' });
+    await assert.rejects(() => cluster.search({ namespace: 'aemtli' }), /fetch failed/);
+    assert.ok(!store.asked.some(a => a.path === '/elsewhere'));
+
+    // Lines that are no JSON objects are skipped, the rest is kept.
+    answer = () => ({ raw: 'not json\n\n"text"\n7\nnull\n{"_time":"2026-10-18T11:00:00Z","_msg":"kept"}\n{"_time":"2026-10-18T11:0' });
+    assert.deepEqual((await cluster.search({ namespace: 'aemtli' })).lines, [{ time: '2026-10-18T11:00:00Z', line: 'kept' }]);
+
+    // A store that sends without end where three lines were asked for: read
+    // up to four megabytes, and then the search hangs up.
+    const line = `${JSON.stringify({ _time: '2026-10-18T11:00:00Z', _msg: 'm'.repeat(950) })}\n`;
+    answer = () => ({ endless: line.repeat(50) });
+    const flood = await cluster.search({ namespace: 'aemtli', limit: 3 });
+    const read = Number(/of the (\d+) the store returned/.exec(flood.cut)[1]);
+    assert.ok(read > 4000 && read <= Math.ceil(4 * 1024 * 1024 / line.length), `${read} lines were read`);
+  } finally {
+    await store.close();
+  }
+  // A store that is not there.
+  await assert.rejects(() => searching({ url: 'http://127.0.0.1:1' }).search({ namespace: 'aemtli' }), /fetch failed/);
 });

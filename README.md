@@ -582,10 +582,18 @@ the door.
 reports what is wrong, each problem with a key that stays the same while it
 lasts:
 
-- an Argo CD application that is degraded or out of sync;
+- an Argo CD application that is out of sync, that has been degraded,
+  missing or of unknown health for more than ten minutes, or that has been
+  progressing for more than half an hour (an app is degraded for a moment
+  whenever one of its pods is replaced);
 - pods that crash, cannot pull their image, or wait to start for more than
   ten minutes, one problem per Deployment, StatefulSet or DaemonSet;
-- a CronJob whose last run failed, or that missed two runs in a row;
+- a Deployment that has had no available pod for more than five minutes;
+- a workload whose pods keep being replaced (see below);
+- a CronJob whose last run failed, or that missed two runs in a row. The
+  problem says why Kubernetes gave up on the Job (`reason`), when the last
+  good run was (`lastSuccess`) and how many runs are missing since
+  (`missedRuns`, counted up to 100);
 - a node that is not ready or under disk, memory or PID pressure;
 - fewer than three ready nodes with the role `node-role.kubernetes.io/etcd`,
   if any node has it (a cluster on SQLite has none and is not judged);
@@ -598,6 +606,19 @@ lasts:
   5xx (a redirect to a sign-in counts as an answer). An address written with
   a leading `?` may stay silent, for a machine that is sometimes booted into
   another system; if it answers with a 5xx, that is still a problem.
+
+Pods that are replaced again and again show in no single look: at any one
+moment the workload has its pod, or is without one for a minute. So
+`cluster_health` counts the pods of each Deployment, StatefulSet and
+DaemonSet that were made in the last hour from a pod template older than
+that, and remembers them from one call to the next: its answer carries
+`seen`, and the caller hands that back with the next call. A workload churns
+when more than twice its pods were replaced in an hour, which is three for a
+workload of one pod. A night of node reboots stays below that. Three
+workloads churning at once
+are one problem of the cluster (`churn/cluster`), and each of them carries
+`under: churn/cluster`. A Deployment that is without a pod because of it
+carries `under` too, so a watch can say one thing once.
 
 Where a handgrip may help, the problem names it, and a tool does it:
 `cluster_restart` restarts a Deployment whose pods crash, `cluster_rerun`
@@ -616,6 +637,15 @@ tunnel belong on no list. What is read is cut, and tokens, passwords, keys,
 cookies and credentials in URLs are blanked as a backstop. The deployment's
 RBAC should be narrowed to the same lists, so they hold even if this code is
 bypassed.
+
+With `CLUSTER_LOGS_URL` set to a log store that speaks VictoriaLogs' query
+API, `cluster_logs_search` finds lines a pod's own log no longer has, such
+as those of a pod that is gone. The query is LogsQL. The time range is the
+last hour unless the call names one, and 24 hours at most. The answer is
+the newest 200 lines and 64 KB at most, blanked like a log. The namespace
+is not part of the query: it goes to the store as `extra_filters`, which
+the store applies to the query and to every query inside it, and it has to
+be on `CLUSTER_LOG_NAMESPACES`. Without the setting the tool is not listed.
 
 A list the API server refuses with 429 while its cache warms up after a
 restart is asked for again after its Retry-After, up to three times and for
@@ -782,7 +812,10 @@ Applications in Argo CD's namespace; reading Longhorn volumes and backups in
 `longhorn-system`, if Longhorn is installed), `CLUSTER_PROBES` (addresses to
 look at, a leading `?` for one that may stay silent), and
 `CLUSTER_LOG_NAMESPACES`, `CLUSTER_HEAL_NAMESPACES` and
-`CLUSTER_RERUN_NAMESPACES`. All are comma-separated.
+`CLUSTER_RERUN_NAMESPACES`. All are comma-separated. Optional:
+`CLUSTER_LOGS_URL`, the address of a log store for `cluster_logs_search`
+(`http://victorialogs.logs.svc:9428`), and `CLUSTER_LOGS_NAMESPACE_FIELD`
+(`namespace`), the field its lines carry their namespace in.
 
 `aemtli model-proxy`: `MODEL_UPSTREAM` (`https://api.anthropic.com`),
 `MODEL_AUTH_HEADER` (`x-api-key`; `authorization` for OpenAI-style APIs),
