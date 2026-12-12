@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exitCodeFor, exitCodeForError, EXIT_OK, EXIT_USAGE, EXIT_RUN_FAILED, EXIT_NOT_RECORDED, EXIT_STOPPED } from '../src/run/exit.mjs';
 import { runJob } from '../src/run/job.mjs';
+import { runRecipe } from '../src/run/runner.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/aemtli.mjs', import.meta.url));
 const FAKE_GOOSE = fileURLToPath(new URL('./fixtures/fake-goose.mjs', import.meta.url));
@@ -83,11 +84,39 @@ test('a job that is told to stop is recorded as cancelled, and what it saved sta
   assert.match(readFileSync(join(dataDir, 'runs', 'slow', record.id, 'run.log'), 'utf8'), /waiting\n.*stopped before it finished: the pod was told to end\n$/s);
   assert.deepEqual(lines, [['started', undefined], ['stopped before it finished', 'warn']]);
 
-  // Told before it began: the same, without waiting for the job.
+  // Told before it began: the same, and the job is not begun.
   const gone = new AbortController();
   gone.abort();
-  const second = await runJob({ name: 'slow', recipesDir, dataDir, env: {}, anthropic: null, signal: gone.signal, params: { started: () => {} } });
-  assert.equal(second.status, 'cancelled');
+  let began = 0;
+  const second = await runJob({ name: 'slow', recipesDir, dataDir, env: {}, anthropic: null, signal: gone.signal, params: { started: () => { began += 1; } } });
+  assert.deepEqual([second.status, second.error, began], ['cancelled', 'stopped before it finished', 0]);
+});
+
+test('a recipe that is told to stop before goose started does not have it do its work', async () => {
+  const { root, recipesDir, dataDir } = dirs({ 'hello.yaml': 'title: Hello\nprompt: hi\n' });
+  const gone = new AbortController();
+  gone.abort();
+  const record = await runRecipe({ recipe: 'hello', recipesDir, dataDir, goose: FAKE_GOOSE, env: { PATH: process.env.PATH, FAKE_GOOSE_ARGS: join(root, 'args') }, signal: gone.signal });
+  assert.deepEqual([record.status, record.error], ['cancelled', 'stopped before it finished']);
+  assert.ok(!existsSync(join(root, 'args')), 'goose was ended before it read its arguments');
+});
+
+test('old runs that cannot be put away do not fail the run that was just written down', { skip: process.getuid?.() === 0 && 'root can remove them' }, async t => {
+  const { root, recipesDir, dataDir } = dirs({ 'fine.mjs': 'export default async () => "ok";\n', 'hello.yaml': 'title: Hello\nprompt: hi\n' });
+  const env = { RECIPES_DIR: recipesDir, DATA_DIR: dataDir, AEMTLI_KEEP_RUNS: '1', GOOSE_BIN: FAKE_GOOSE, FAKE_GOOSE_ARGS: join(root, 'args') };
+  for (const [command, recipe] of [['job', 'fine'], ['run', 'hello']]) {
+    // An older run in a directory that cannot be listed, and so not emptied.
+    const old = join(dataDir, 'runs', recipe, '20200101T000000Z-0000');
+    mkdirSync(old, { recursive: true });
+    writeFileSync(join(old, 'run.log'), 'an old run\n');
+    chmodSync(old, 0o000);
+    t.after(() => chmodSync(old, 0o700));
+    const ended = await aemtli([command, recipe], env);
+    assert.equal(ended.code, 0, `${command}: not 75, or a second pod would do the work again`);
+    assert.deepEqual(ended.lines.filter(line => line.level === 'warn').map(line => [line.message, line.error.code]), [['old runs were not put away', 'EACCES']]);
+    assert.equal(ended.lines.at(-1).status, 'succeeded');
+    assert.ok(existsSync(old), 'and it is still there for the next run to try');
+  }
 });
 
 test('the command ends with 0 for a run that did its work, 70 for one that failed and said so, 2 when nothing could run', async () => {
