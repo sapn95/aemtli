@@ -346,7 +346,9 @@ async function mcpGateway() {
   }
   // The server processes go after the calls they are answering, not before:
   // a tool that was cut may have run or not, and nobody can tell which.
-  stopOnSignal({ servers: started.servers, graceMs: grace(), close: () => started.gateway.close(), log: said });
+  // A call counts until it is answered, also when its caller has gone: a
+  // job's pod is often moved together with its gateway's.
+  stopOnSignal({ servers: started.servers.map(server => ({ server, untilAnswered: true })), graceMs: grace(), close: () => started.gateway.close(), log: said });
 }
 
 /**
