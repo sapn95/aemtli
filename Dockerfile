@@ -2,12 +2,12 @@
 # uv and python for uvx), plus the runner and the web UI.
 #
 # Every base is pinned by digest; Dependabot moves digest and tag together.
-FROM docker.io/library/node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS node
-FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM docker.io/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS node
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 # goose's own image is Debian bookworm, like the node image above, so node's
 # binary runs on it unchanged.
-FROM ghcr.io/aaif-goose/goose:v1.62.0@sha256:1e2219aaec7aa89a1710bec64f8f2c3c5e63aa078af8556755c91fa5024d5f7e
+FROM ghcr.io/aaif-goose/goose:v1.63.0@sha256:1638ed89aec0543d70651825d9b19c1b517740a27fc0ede8ac1fc01202567b34
 
 USER root
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
