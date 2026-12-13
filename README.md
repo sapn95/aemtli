@@ -189,11 +189,12 @@ export default async function (ctx) {
   Approvals apply as they do for agents. A gateway that is not up yet
   (refused, or no address) is waited for, up to three minutes: gateways
   restart with every image and install their server first. A call that
-  fails on the way (the connection is lost, a 502, 503 or 504, no answer in
-  time) is made again, twice at most, when the server lists the tool with
-  `readOnlyHint`. A tool that may have run is never called twice: a second
-  letter is worse than a failed run. For a call that is safe to make twice
-  (the same file to the same path), say so: `call(name, args, { repeat: true })`.
+  fails on the way (the connection is lost, a 502, 503 or 504) is made
+  again, twice at most, and one that got no answer in time once, when the
+  server lists the tool with `readOnlyHint`. A tool that may have run is
+  never called twice: a second letter is worse than a failed run. For a
+  call that is safe to make twice (the same file to the same path), say so:
+  `call(name, args, { repeat: true })`.
 - `ctx.notify({ title, message })` sends one push, for a run worth a look
   on a phone (see Notifications). With `NOTIFY_URL` and `NOTIFY_TOKEN_FILE`
   it goes through the web pod, which sends it on by Web Push and ntfy;
@@ -968,9 +969,9 @@ long it took and how many bytes came back. The model proxy logs a path
 without its query. A job's pod logs what the runner did. What the job writes
 with `ctx.log`, and why a run failed, stay in `run.log` and on the run's
 page. The logger is the backstop behind that: a field named like a secret is
-blanked, a field called `arguments`, `args`, `params` or `body` is reduced to
-its names and its size, and every string is searched for tokens, passwords
-and credentials in URLs, and cut.
+blanked, a field called `arguments`, `args`, `params`, `body`, `input` or
+`content` is reduced to its names and its size, and every string is
+searched for tokens, passwords and credentials in URLs, and cut.
 
 A third-party MCP server's own stderr is passed on line by line, searched the
 same way and then cut at 300 characters a line. What such a server prints is

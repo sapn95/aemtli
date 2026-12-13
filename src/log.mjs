@@ -10,9 +10,10 @@
 // What must never be in a line: a secret, a token, the text of a letter or a
 // mail, the value of a tool's argument. So a caller logs names and sizes
 // (`sizes` below), and the logger is the backstop: a field whose name says it
-// is a secret is blanked, a field called `arguments`, `args`, `params` or
-// `body` is reduced to its names and its size, and every string is searched
-// for what looks like a credential (redact.mjs) and cut.
+// is a secret is blanked, a field called `arguments`, `args`, `params`,
+// `body`, `input` or `content` is reduced to its names and its size, and
+// every string is searched for what looks like a credential (redact.mjs) and
+// cut.
 //
 // A logger is a function, `log(message, fields)`, and that is its whole
 // contract: every module here takes one as an option and a test passes
