@@ -24,8 +24,9 @@ own.
 5. `gh pr merge --rebase`.
 
 **A release** is a commit of its own, last on the PR it ships with:
-`npm version <minor|patch> --no-git-tag-version`, committed as
-`Release x.y.z`. After the merge, tag that commit on `main`
+`npm version <minor|patch> --no-git-tag-version`, and the same version as
+`newTag` in `deploy/kubernetes/base` and `deploy/kubernetes/example`,
+committed as `Release x.y.z`. After the merge, tag that commit on `main`
 (`git tag -a vx.y.z -m vx.y.z`, push the tag). `.github/workflows/release.yml`
 builds the image for amd64 and arm64, pushes it to GHCR with a provenance
 attestation, and makes the GitHub release. Then bump the image tag and the
