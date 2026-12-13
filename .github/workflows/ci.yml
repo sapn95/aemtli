@@ -102,7 +102,7 @@ jobs:
         with:
           persist-credentials: false
       - name: actionlint
-        uses: raven-actions/actionlint@v2.2.0
+        uses: raven-actions/actionlint@v2.3.0
         env:
           SHELLCHECK_OPTS: --severity=warning
       - name: yamllint
