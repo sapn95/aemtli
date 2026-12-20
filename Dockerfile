@@ -3,11 +3,11 @@
 #
 # Every base is pinned by digest; Dependabot moves digest and tag together.
 FROM docker.io/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS node
-FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # goose's own image is Debian bookworm, like the node image above, so node's
 # binary runs on it unchanged.
-FROM ghcr.io/aaif-goose/goose:v1.63.0@sha256:1638ed89aec0543d70651825d9b19c1b517740a27fc0ede8ac1fc01202567b34
+FROM ghcr.io/aaif-goose/goose:v1.64.0@sha256:5978f810b6291a4de0c1661e63581e56b9c0023b5afc8514476ff6d0f943f0cd
 
 USER root
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
