@@ -68,6 +68,9 @@ test('hold_if: "**.name" holds the argument wherever it stands, and lets the res
   assert.equal(p.decide('create-event', { subject: 'x', attendees: who }), 'approve', 'with no body at all');
   assert.equal(p.decide('create-event', { events: [{ subject: 'x' }, { body: { Attendees: who } }] }), 'approve', 'in a list, in another spelling');
   assert.equal(p.decide('create-event', { body: { attendees: [] }, ATTENDEES: 'someone@example.com' }), 'approve', 'an empty one does not hide a filled one');
+  // Nor when the empty one is met first: every key of that name is looked at.
+  assert.equal(p.decide('create-event', { attendees: [], body: { attendees: who } }), 'approve', 'an empty one above a filled one');
+  assert.equal(p.decide('create-event', { attendees: [], Attendees: who }), 'approve', 'an empty one beside a filled one in another spelling');
   // What has to run without a question.
   assert.equal(p.decide('create-event', { body: { subject: 'x', start: { dateTime: '2027-01-05T10:00:00' } } }), 'allow', 'an entry of his own');
   assert.equal(p.decide('create-event', { body: { attendees: [] }, attendees: null }), 'allow', 'an empty list sends nothing');
@@ -99,6 +102,13 @@ test("the README's example policy holds an invitation in both shapes the mail se
   // ms-365-mcp-server puts a field that stands beside body into the event.
   assert.equal(p.decide('create-calendar-event', { body: entry, attendees: who }), 'approve', 'attendees beside body');
   assert.equal(p.decide('create-calendar-event', { body: entry }), 'allow', 'an entry of his own still runs');
+  // The rule the README names for a gateway that does not know "**" yet.
+  const before = /takes\s+`(\[body\.attendees, attendees\])`/.exec(readme)?.[1];
+  assert.ok(before, 'the rule for an earlier release is still in the README');
+  const earlier = parsePolicy(`allow: [create-calendar-event]\nhold_if:\n  create-calendar-event: ${before}\n`);
+  assert.equal(earlier.decide('create-calendar-event', { body: { ...entry, attendees: who } }), 'approve');
+  assert.equal(earlier.decide('create-calendar-event', { body: entry, attendees: who }), 'approve');
+  assert.equal(earlier.decide('create-calendar-event', { body: entry }), 'allow');
 });
 
 /** Starts a gateway on free ports with the fake server; `body` gets helpers. */
