@@ -12,8 +12,22 @@ export const APPROVAL_ID = /^\d{8}T\d{6}Z-[0-9a-f]{16}$/;
 const newId = date => `${date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z')}-${randomBytes(8).toString('hex')}`;
 
 const MAX_ARGUMENTS = 64 * 1024;
+// No tool takes lists in lists this deep. The size limit counts the text of
+// the arguments, and a few kilobytes of brackets are megabytes once every
+// level is drawn with its indentation.
+const MAX_DEPTH = 32;
 const MAX_RESULT = 32 * 1024;
 const MAX_PENDING = 200;
+
+/**
+ * Whether lists and objects in `value` are nested more than `levels` deep.
+ * It gives up at the first place that is, so it never goes deeper itself.
+ */
+function deeperThan(value, levels) {
+  if (!value || typeof value !== 'object') return false;
+  if (levels === 0) return true;
+  return (Array.isArray(value) ? value : Object.values(value)).some(inner => deeperThan(inner, levels - 1));
+}
 
 /** The same JSON for the same value, whatever order its keys came in. */
 function stable(value) {
@@ -46,7 +60,9 @@ export function createApprovals({ dir, ttlMs = 7 * 24 * 3600_000, keep = 500, no
     }
   }
   const save = record => {
-    writeJsonAtomic(path(record.id), record);
+    // Without indentation: the arguments are an agent's, and the limit on
+    // them is a limit on the file only when nesting adds nothing to it.
+    writeJsonAtomic(path(record.id), record, { compact: true });
     cache.set(record.id, record);
     return record;
   };
@@ -90,6 +106,9 @@ export function createApprovals({ dir, ttlMs = 7 * 24 * 3600_000, keep = 500, no
      * twice: the agent gets the same request back.
      */
     hold(tool, args = {}) {
+      // Before anything reads the arguments to their end: stable() below
+      // calls itself once per level.
+      if (deeperThan(args, MAX_DEPTH)) throw new Error(`the arguments are nested more than ${MAX_DEPTH} levels deep`);
       const key = stable({ tool, args });
       if (key.length > MAX_ARGUMENTS) throw new Error(`the arguments are over ${MAX_ARGUMENTS / 1024} KB`);
       const cutoff = now().getTime() - ttlMs;

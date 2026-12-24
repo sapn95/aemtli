@@ -31,10 +31,15 @@ export function runDir(dataDir, recipe, id) {
   return join(dataDir, 'runs', recipe, id);
 }
 
-/** Writes a JSON file in one step, so a reader never sees half of it. */
-export function writeJsonAtomic(path, value) {
+/**
+ * Writes a JSON file in one step, so a reader never sees half of it. It is
+ * laid out for a person to read unless `compact` is set, which is for a
+ * value whose shape a stranger chooses: laid out, each level of nesting adds
+ * two spaces to every line below it.
+ */
+export function writeJsonAtomic(path, value, { compact = false } = {}) {
   const tmp = `${path}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  writeFileSync(tmp, `${compact ? JSON.stringify(value) : JSON.stringify(value, null, 2)}\n`);
   renameSync(tmp, path);
 }
 
