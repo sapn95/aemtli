@@ -6,32 +6,57 @@
 
 // Names whose value is a secret, in key=value, "key": "value" and --key value.
 const SECRET_NAMES = 'token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|signature';
+// How long the name of a --flag may be, and how far into it the word that
+// makes it a secret may begin; and how long the scheme of a URL may be.
+const FLAG_NAME = 120;
+const FLAG_WORD = 60;
+const SCHEME = 200;
 // A value in quotes, as a pattern's second group (the quote) and what is
 // between: up to the same quote again, spaces and commas included, past
 // whatever a backslash escapes. A quote that is never closed ends with its
 // line.
 const QUOTED = String.raw`(["'])(?:\\.|(?!\2)[^\\\n])+\2?`;
 
+// A log is blanked whole and cut afterwards (redact), so every pattern has to
+// cost time in step with the text and never with its square. What makes a
+// pattern slow is a run that many places in the text each read to its end: a
+// long word of dots or dashes, a row of spaces, one flag after the other. So
+// no pattern here has two open-ended runs side by side, and one that may
+// begin anywhere in a long word reads a bounded piece of it. A test times
+// them on such text (test/log.test.mjs).
+
 /** The patterns, with `names` as the alternation of key names to blank. */
 function patterns(names) {
   return [
     // Private keys, whole blocks.
     [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[a private key, blanked]'],
-    // Authorization and cookie headers, as text or as JSON.
-    [/(["']?(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest)?\s*)[^\s"',;]+/gi, '$1[blanked]'],
+    // Authorization and cookie headers, as text or as JSON. Spaces may follow
+    // the quote and the scheme, and only them: two runs of spaces with nothing
+    // that must stand between them would share one row of spaces in every way.
+    [/(["']?(?:proxy-)?authorization["']?\s*[:=]\s*(?:["']\s*)?(?:(?:bearer|basic|token|digest)\s*)?)[^\s"',;]+/gi, '$1[blanked]'],
     [/(["']?(?:set-)?cookie["']?\s*[:=]\s*["']?)[^"'\n]+/gi, '$1[blanked]'],
     // Credentials in a URL: the whole user part, up to the last @ before the
     // path. A password with an @ of its own does not end at the first one.
-    [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1[blanked]@'],
+    // The pattern begins at the "://" and only then looks back for the
+    // scheme, a bounded way: beginning at the scheme would read a long dotted
+    // word from each of its parts to its end.
+    [new RegExp(`(:\\/\\/)(?<=\\b[a-z][a-z0-9+.-]{0,${SCHEME - 1}}:\\/\\/)[^\\s/?#]*@`, 'gi'), '$1[blanked]@'],
     // key=value and "key": "value" for names that hold secrets. A value in
     // quotes goes whole; one without ends at whitespace, or at what a list or
     // a query string puts after a value.
     [new RegExp(`((?:^|[\\s"',;{(&?])["']?[\\w.-]*(?:${names})["']?\\s*[:=]\\s*)(?:${QUOTED}|[^\\s"',;&)}]+)`, 'gi'), '$1$2[blanked]$2'],
-    // --token x, --password=x, --password "x y".
-    [new RegExp(`(--[\\w-]*(?:token|password|secret|key)[\\w-]*[=\\s]+)(?:${QUOTED}|\\S+)`, 'gi'), '$1$2[blanked]$2'],
+    // --token x, --password=x, --password "x y". The flag begins where its
+    // dashes begin and takes all of them; the name after them has at most
+    // FLAG_NAME characters and says what it holds within the first FLAG_WORD.
+    // A row of dashes, or of one flag after the other, is then read once.
+    [new RegExp(`((?<!-)-{2,}(?!-)(?=[\\w-]{0,${FLAG_WORD}}?(?:token|password|secret|key))[\\w-]{1,${FLAG_NAME}}[=\\s]+)(?:${QUOTED}|\\S+)`, 'gi'), '$1$2[blanked]$2'],
     // Tokens that say what they are by their prefix.
     [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[\w-]{20,}|sk-[A-Za-z0-9]{20,}|xox[abprs]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|cfat_[\w-]{20,}|tk_[A-Za-z0-9]{20,})\b/g, '[a token, blanked]'],
-    [/\b(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})\b/g, '[a JWT, blanked]'],
+    // A JWT: three words with dots between, the first from "eyJ" on. It is
+    // looked for from the start of a word, and the two words after the dot are
+    // checked before the "eyJ" is: a word of many "eyJ" is then read once and
+    // not once for each of them.
+    [/(?<![\w-])(?=[\w-]+\.[\w-]{10,}\.[\w-]{10,}\b)([\w-]*?)\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}\b/g, '$1[a JWT, blanked]'],
   ];
 }
 
@@ -49,6 +74,8 @@ const FOR_A_LOG_LINE = [
 
 /** A log with what looks like a credential blanked, at most `max` characters from the end. */
 export function redact(text, max = 12_000) {
+  // Blanked whole, then cut: a cut first could take the name off a value or
+  // the first line off a key, and what is left of either no pattern knows.
   let out = String(text);
   for (const [pattern, replacement] of FOR_A_READ_LOG) out = out.replace(pattern, replacement);
   return out.slice(-max);

@@ -151,6 +151,65 @@ test('a credential goes whole: a password with an @ in it, a value in quotes wit
   assert.equal(blank(`long ${'y'.repeat(9000)}`, 100), `long ${'y'.repeat(95)}…`, 'a word longer than all that is kept is cut where it is');
 });
 
+test('blanking costs time in step with the text: a long word, a row of dashes, spaces or flags is read once', () => {
+  // Each of these took seconds before, and twice the text four or eight
+  // times as long: every part of the run was read to its end again. A pod
+  // writes such a line when a stranger sends it one, and the cluster server
+  // answers nothing while it blanks.
+  const slow = {
+    'a word of dots': 'a.'.repeat(50_000),
+    'a row of dashes': '-'.repeat(100_000),
+    'one flag after the other': '--key'.repeat(1200),
+    'spaces after a header': `authorization:${' '.repeat(100_000)}`,
+    'a word of many eyJ': `eyJ${'a'.repeat(11)}-`.repeat(13_000),
+  };
+  const timed = (what, text, fn) => {
+    const began = process.hrtime.bigint();
+    const out = fn(text);
+    const ms = Number(process.hrtime.bigint() - began) / 1e6;
+    assert.ok(ms < 1000, `${what}: ${Math.round(ms)} ms for ${text.length} characters`);
+    return out;
+  };
+  for (const [what, text] of Object.entries(slow)) {
+    // What stands behind the run is still found.
+    const out = timed(what, `${text} token=${QUERY}`, redact);
+    assert.ok(out.endsWith('[blanked]') && !out.includes(QUERY), `${what}: ${out.slice(-40)}`);
+  }
+  // A value of a log line is cut to 8000 characters before it is searched,
+  // and that was enough for a quarter of a minute.
+  timed('one flag after the other, as a log field', '--key'.repeat(1600), blank);
+});
+
+test('the patterns that read a run once blank what they did before', () => {
+  const login = (scheme, host) => `${scheme}://${['user', PASSWORD].join(':')}@${host}`;
+  // The scheme of a URL may be a dotted word, and a long one may stand before it.
+  assert.equal(redact(`GET ${login('a.b-c+d', 'example.com')}/x`), 'GET a.b-c+d://[blanked]@example.com/x');
+  assert.equal(redact(`${'a.'.repeat(2000)}b${login('', 'example.com')}`), `${'a.'.repeat(2000)}b://[blanked]@example.com`);
+
+  // A flag: after any number of dashes, glued to a word, with = or a space.
+  assert.equal(redact(`run ---token ${QUERY} --verbose`), 'run ---token [blanked] --verbose');
+  assert.equal(redact(`${'-'.repeat(300)}token ${QUERY}`), `${'-'.repeat(300)}token [blanked]`, 'a rule of dashes before it');
+  assert.equal(redact(`run --my-api-token=${QUERY}`), 'run --my-api-token=[blanked]');
+  assert.equal(redact(`tool--password   ${PASSWORD} next`), 'tool--password   [blanked] next');
+  assert.equal(redact(`run --${'x'.repeat(30)}-key-file ${QUERY}`), `run --${'x'.repeat(30)}-key-file [blanked]`);
+  assert.equal(redact('run --verbose --keep-going now'), 'run --verbose --keep-going now', 'a flag that only begins like one');
+
+  // The Authorization header, with spaces where a client may put them.
+  assert.equal(redact(`authorization:   Bearer   ${BEARER}`), 'authorization:   Bearer   [blanked]');
+  assert.equal(redact(`{"Authorization": "Basic ${BEARER}"}`), '{"Authorization": "Basic [blanked]"}');
+  assert.equal(redact(`proxy-authorization = ${BEARER}, next`), 'proxy-authorization = [blanked], next');
+  assert.equal(redact(`authorization: " bearer ${BEARER}"`), 'authorization: " bearer [blanked]"', 'the scheme used to go and the token stay');
+
+  // A JWT, built from parts: alone, behind a dash, behind dots, two in a row.
+  const jwt = [`eyJ${'h'.repeat(17)}`, 'p'.repeat(27), `${'s'.repeat(40)}-_s`].join('.');
+  assert.equal(redact(`jwt ${jwt} here`), 'jwt [a JWT, blanked] here');
+  assert.equal(redact(`x-${jwt}`), 'x-[a JWT, blanked]');
+  assert.equal(redact(`1.2.3.${jwt}`), '1.2.3.[a JWT, blanked]');
+  assert.equal(redact(`${jwt}.${jwt}`), '[a JWT, blanked].[a JWT, blanked]');
+  assert.equal(redact(`${jwt}--`), '[a JWT, blanked]--');
+  for (const none of ['eyJ word', `eyJ${'a'.repeat(12)}.short.${'c'.repeat(12)}`]) assert.equal(redact(none), none, 'a word that only begins like one');
+});
+
 test('whatever is handed to it, the logger writes a line and never throws', () => {
   const { log, events } = capture();
   const loop = { name: 'loop' };
