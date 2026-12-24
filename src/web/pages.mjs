@@ -267,9 +267,19 @@ export function visible(text) {
     c => `<span class="hidden-char">U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}</span>`);
 }
 
-/** One argument of a held call, whole: short values inline, the rest as a block. */
+/**
+ * One argument of a held call, whole: short values inline, the rest as a
+ * block. A list or an object is laid out line by line, unless that makes it
+ * several times as long: lists nested deep are mostly indentation then, and
+ * a page of megabytes helps nobody decide. On one line it is still whole.
+ */
 function argValue(value) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  let text = value;
+  if (typeof value !== 'string') {
+    const compact = JSON.stringify(value);
+    text = JSON.stringify(value, null, 2);
+    if (text.length > 4 * compact.length + 200) text = compact;
+  }
   return text.includes('\n') || text.length > 120 ? `<pre>${visible(text)}</pre>` : visible(text);
 }
 

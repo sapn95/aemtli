@@ -49,6 +49,22 @@ test('the owner sees every argument whole, and what would hide is shown', () => 
   assert.match(html, /<code class="tool">epost_send<\/code>/, 'the real tool name next to the words');
 });
 
+test('an argument nested deep is shown whole on one line, not as a page of indentation', () => {
+  const nested = levels => {
+    let value = 1;
+    for (let i = 0; i < levels; i += 1) value = [value];
+    return value;
+  };
+  const page = args => needsYou({ items: [{ gateway: 'epost', gatewayTitle: 'ePost', tool: 'epost_send', id: 'x', requestedAt: '2026-10-11T12:00:00Z', arguments: args }], unreachable: [] }, 'UTC');
+  const deep = Array.from({ length: 500 }, () => nested(30));
+  const text = JSON.stringify(deep);
+  const html = page({ list: deep });
+  assert.ok(html.includes(`<pre>${text}</pre>`), 'every bracket of it');
+  assert.ok(html.length < text.length + 5000, `${html.length} characters of page for ${text.length} of argument`);
+  // What a tool really takes is laid out line by line, as before.
+  assert.match(page({ to: [{ name: 'Example_Bank', city: 'Bern' }] }), /<pre>\[\n {2}\{\n {4}&quot;name&quot;: &quot;Example_Bank&quot;,\n {4}&quot;city&quot;: &quot;Bern&quot;\n {2}\}\n\]<\/pre>/);
+});
+
 test('tool names read as words, without the gateway prefix', () => {
   assert.equal(toolWords('epost_send_letter', 'epost'), 'send letter');
   assert.equal(toolWords('send-mail', 'ms365'), 'send mail');

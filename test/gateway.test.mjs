@@ -380,6 +380,42 @@ test('the store: arguments have a size limit, nobody decides past the time to li
   assert.equal(store.get('../etc/passwd'), null);
 });
 
+// A list in a list in a list, `levels` deep.
+const nested = levels => {
+  let value = 1;
+  for (let i = 0; i < levels; i += 1) value = [value];
+  return value;
+};
+
+test('the store: arguments nested deep are refused before anything is saved, and a record is as large as its arguments', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aemtli-ap-'));
+  const store = createApprovals({ dir, now: () => new Date('2026-10-11T12:00:00Z') });
+  // 4 KB of brackets passed the size limit and were 8 MB on the volume:
+  // eight such calls filled it, and then nothing could be held or decided.
+  assert.ok(JSON.stringify(nested(2000)).length < 5000);
+  assert.throws(() => store.hold('send', { list: nested(2000) }), /nested more than 32 levels deep/);
+  assert.throws(() => store.hold('send', { list: nested(32) }), /nested more than 32 levels deep/, 'the arguments themselves are the first level');
+  assert.deepEqual(readdirSync(dir), [], 'nothing was written');
+  // As deep as it may be, and wide: laid out line by line this is a megabyte.
+  const wide = { list: Array.from({ length: 500 }, () => nested(30)) };
+  const text = JSON.stringify(wide);
+  assert.ok(JSON.stringify(wide, null, 2).length > 30 * text.length);
+  const held = store.hold('send', wide);
+  const size = readFileSync(join(dir, `${held.id}.json`)).length;
+  assert.ok(size <= text.length + 300, `${size} bytes on the volume for ${text.length} of arguments`);
+  assert.deepEqual(createApprovals({ dir }).get(held.id).arguments, wide, 'and it is read back as it was');
+});
+
+test('a held call with arguments nested deep is refused with the reason, and nothing waits', () =>
+  withGateway(async ({ rpc, open, admin }) => {
+    const sid = await open();
+    const answer = await rpc('tools/call', { name: 'send_thing', arguments: { to: nested(2000) } }, sid);
+    assert.match(answer.body.error.message, /nested more than 32 levels deep/);
+    assert.deepEqual((await admin('/approvals')).body.approvals, []);
+    // A call that is not held is the server's own business, as before.
+    assert.match((await rpc('tools/call', { name: 'read_thing', arguments: { id: '1', list: nested(40) } }, sid)).body.result.content[0].text, /^read_thing/);
+  }));
+
 test('ids never collide, and the number of waiting calls has a limit', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aemtli-ap-'));
   const store = createApprovals({ dir, now: () => new Date('2026-10-11T12:00:00Z') });
