@@ -44,6 +44,12 @@ function utcOf(wall) {
 }
 
 const minute = at => String(at?.dateTime ?? '').slice(0, 16);
+// ms-365-mcp-server takes a field of the event that stands beside "body" and
+// puts it into the request (its "body field fallback"; what "body" holds
+// itself wins). The fake does the same, so a test can see what a policy that
+// looks into "body" alone lets through.
+const EVENT_FIELDS = ['subject', 'start', 'end', 'attendees', 'location', 'showAs', 'sensitivity', 'categories', 'isAllDay'];
+const withStray = (body, beside) => ({ ...Object.fromEntries(EVENT_FIELDS.filter(name => beside[name] !== undefined).map(name => [name, beside[name]])), ...body });
 
 /**
  * `events` are there from the start. `pageSize` caps a page whatever `top`
@@ -131,7 +137,8 @@ export function fakeCalendar({ events = [], pageSize = 1000, file, loseCreate = 
     'get-calendar-event'(a) {
       return shape(one(a.eventId), a);
     },
-    'create-calendar-event'({ body = {} }) {
+    'create-calendar-event'({ body: given = {}, ...beside }) {
+      const body = withStray(given, beside);
       if (!body.start || !body.end) throw new Error('BadRequest: an event needs a start and an end');
       const twin = body.transactionId && state.events.find(e => e.transactionId === body.transactionId);
       if (twin) return shape(twin, { timezone: ZONE });
@@ -143,7 +150,8 @@ export function fakeCalendar({ events = [], pageSize = 1000, file, loseCreate = 
       if (state.creates === loseCreate) throw new Error('The request timed out');
       return shape(event, { timezone: ZONE });
     },
-    'update-calendar-event'({ eventId, body = {} }) {
+    'update-calendar-event'({ eventId, body: given = {}, ...beside }) {
+      const body = withStray(given, beside);
       const event = one(eventId);
       // Graph says so itself: a transactionId is set once.
       if (body.transactionId) throw new Error('BadRequest: transactionId cannot be changed');

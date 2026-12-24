@@ -307,7 +307,7 @@ events unless asked for more and names the next page in `@odata.nextLink`;
 past fifty pages the helper fails rather than work with part of a calendar.
 
 The calls go through the gateway like any other, so the policy decides what
-waits. With `hold_if` on `body.attendees`, an entry that invites somebody
+waits. With `hold_if` on `**.attendees`, an entry that invites somebody
 comes back as `held` with the `request` it waits as, and so does
 `cancel(key)` where cancellations need a yes. The gateway hands the same
 pending request back for the same call, but a job should still keep in
@@ -367,11 +367,17 @@ deny: [epost_login]
 # An allowed call is held when one of these arguments is filled: a calendar
 # entry is private, one with attendees sends invitations.
 hold_if:
-  create-calendar-event: [body.attendees]
+  create-calendar-event: ['**.attendees']
 ```
 
-`hold_if` paths are dotted argument names, matched without regard to case;
-an empty list, object or string, `null` and `false` count as not filled.
+`hold_if` paths are argument names, matched without regard to case; an empty
+list, object or string, `null` and `false` count as not filled. A dotted path
+such as `body.attendees` names that one place and no other. `**.attendees` is
+the name wherever it stands in the arguments, inside objects and lists at any
+depth. Use it unless the server is known to read one place only:
+ms-365-mcp-server also takes `attendees` beside `body` and puts it into the
+event, so a rule on `body.attendees` alone lets that invitation through. A
+tool that changes an entry needs the same rule as the one that makes it.
 
 The example has one gateway, for [epost-mcp](https://github.com/sapn95/epost-mcp),
 in [`deploy/kubernetes/example/mcp-epost`](deploy/kubernetes/example/mcp-epost).
