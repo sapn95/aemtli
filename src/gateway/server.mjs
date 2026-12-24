@@ -155,7 +155,8 @@ export function createGateway({ command, env = process.env, policy, approvals, a
       if (policy.decide(t.name) === 'approve') {
         return { ...t, description: `${t.description ?? ''}\n\nNeeds the owner's approval: the call waits until they decide.`.trim() };
       }
-      const holds = policy.holdsWhen(t.name);
+      // "**.attendees" is the policy's way to write it; an agent reads words.
+      const holds = policy.holdsWhen(t.name).map(path => (path.startsWith('**.') ? `${path.slice(3)} (anywhere in the arguments)` : path));
       return holds.length
         ? { ...t, description: `${t.description ?? ''}\n\nWith ${holds.join(' or ')} filled in, it needs the owner's approval: the call waits until they decide.`.trim() }
         : t;

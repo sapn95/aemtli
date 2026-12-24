@@ -9,17 +9,26 @@
 //   approve: [epost_delete_letter]
 //   deny: [epost_login]
 //   hold_if:
-//     create-calendar-event: [body.attendees]
+//     create-calendar-event: ['**.attendees']
 //
 // hold_if holds an allowed call when one of the named arguments is there and
 // not empty. Creating a calendar entry is private, but one with attendees
 // makes Outlook send invitations: the same tool, once inward and once
 // outward, and only its arguments tell which.
+//
+// A dotted path such as body.attendees names one place and no other. A
+// server may read the same field in a second place: ms-365-mcp-server takes
+// "attendees" beside "body" and puts it into the event, so a rule on
+// body.attendees alone let such an invitation through. "**.attendees" is the
+// name wherever it stands, inside objects and lists at any depth, and is the
+// form to use unless the server is known to read one place only.
 import { parse as parseYaml } from 'yaml';
 
 const DECISIONS = ['allow', 'approve', 'deny'];
 const PATTERN = /^[A-Za-z0-9_.*-]+$/;
 const PATH = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
+// "**.name": that one name, wherever it stands in the arguments.
+const ANYWHERE = /^\*\*\.([A-Za-z0-9_-]+)$/;
 
 /**
  * The value at a dotted path, matching each key without regard to case: a
@@ -46,6 +55,36 @@ function present(value) {
   return true;
 }
 
+/**
+ * Whether a key called `name`, in any spelling, is filled somewhere in
+ * `value`: in an object or in a list, at any depth. It walks with a list of
+ * its own and not by calling itself, so arguments nested a few thousand deep
+ * are read to the end instead of running out of stack.
+ */
+function anywhere(value, name) {
+  const wanted = name.toLowerCase();
+  const open = [value];
+  while (open.length) {
+    const here = open.pop();
+    if (!here || typeof here !== 'object') continue;
+    if (Array.isArray(here)) {
+      for (const inner of here) open.push(inner);
+      continue;
+    }
+    for (const [key, inner] of Object.entries(here)) {
+      if (key.toLowerCase() === wanted && present(inner)) return true;
+      open.push(inner);
+    }
+  }
+  return false;
+}
+
+/** Whether the argument a hold_if path names is filled in `args`. */
+function filled(args, path) {
+  const name = ANYWHERE.exec(path)?.[1];
+  return name ? anywhere(args, name) : present(at(args, path));
+}
+
 /** A matcher for one pattern; "*" matches any run of characters. */
 function matcher(pattern) {
   const source = pattern.split('*').map(part => part.replace(/[.-]/g, '\\$&')).join('.*');
@@ -66,8 +105,8 @@ export function parsePolicy(text) {
   if (typeof holdIf !== 'object' || Array.isArray(holdIf)) throw new Error('hold_if must map tool names to argument paths');
   const conditions = Object.entries(holdIf).map(([tool, paths]) => {
     if (!PATTERN.test(tool)) throw new Error(`hold_if: "${tool}" is not a tool name`);
-    if (!Array.isArray(paths) || !paths.length || !paths.every(x => typeof x === 'string' && PATH.test(x))) {
-      throw new Error(`hold_if.${tool} must be a list of argument paths such as body.attendees`);
+    if (!Array.isArray(paths) || !paths.length || !paths.every(x => typeof x === 'string' && (PATH.test(x) || ANYWHERE.test(x)))) {
+      throw new Error(`hold_if.${tool} must be a list of argument paths such as body.attendees, or "**.attendees" for that name at any depth`);
     }
     return { match: matcher(tool), paths };
   });
@@ -92,10 +131,10 @@ export function parsePolicy(text) {
     decide(tool, args) {
       for (const decision of ['deny', 'approve', 'allow']) {
         if (!lists[decision].some(m => m.test(tool))) continue;
-        if (decision === 'allow' && args !== undefined && pathsFor(tool).some(p => present(at(args, p)))) return 'approve';
+        if (decision === 'allow' && args !== undefined && pathsFor(tool).some(p => filled(args, p))) return 'approve';
         return decision;
       }
-      if (fallback === 'allow' && args !== undefined && pathsFor(tool).some(p => present(at(args, p)))) return 'approve';
+      if (fallback === 'allow' && args !== undefined && pathsFor(tool).some(p => filled(args, p))) return 'approve';
       return fallback;
     },
     /** What makes an allowed call to this tool wait, for its description. */
