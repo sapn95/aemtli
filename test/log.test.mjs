@@ -160,6 +160,7 @@ test('blanking costs time in step with the text: a long word, a row of dashes, s
     'a word of dots': 'a.'.repeat(50_000),
     'a row of dashes': '-'.repeat(100_000),
     'one flag after the other': '--key'.repeat(1200),
+    'flags that hold nothing': '--abcdefgh'.repeat(20_000),
     'spaces after a header': `authorization:${' '.repeat(100_000)}`,
     'a word of many eyJ': `eyJ${'a'.repeat(11)}-`.repeat(13_000),
   };
@@ -185,6 +186,7 @@ test('the patterns that read a run once blank what they did before', () => {
   // The scheme of a URL may be a dotted word, and a long one may stand before it.
   assert.equal(redact(`GET ${login('a.b-c+d', 'example.com')}/x`), 'GET a.b-c+d://[blanked]@example.com/x');
   assert.equal(redact(`${'a.'.repeat(2000)}b${login('', 'example.com')}`), `${'a.'.repeat(2000)}b://[blanked]@example.com`);
+  assert.equal(redact(login('x'.repeat(300), 'example.com')), `${'x'.repeat(300)}://[blanked]@example.com`, 'a scheme of any length, as before');
 
   // A flag: after any number of dashes, glued to a word, with = or a space.
   assert.equal(redact(`run ---token ${QUERY} --verbose`), 'run ---token [blanked] --verbose');
@@ -193,6 +195,10 @@ test('the patterns that read a run once blank what they did before', () => {
   assert.equal(redact(`tool--password   ${PASSWORD} next`), 'tool--password   [blanked] next');
   assert.equal(redact(`run --${'x'.repeat(30)}-key-file ${QUERY}`), `run --${'x'.repeat(30)}-key-file [blanked]`);
   assert.equal(redact('run --verbose --keep-going now'), 'run --verbose --keep-going now', 'a flag that only begins like one');
+  // The two bounds of a flag, at their edge: a name of 120 characters, and
+  // one that says what it holds after 60 others. Past them it is no flag.
+  assert.equal(redact(`run --key-${'x'.repeat(116)} ${QUERY}`), `run --key-${'x'.repeat(116)} [blanked]`);
+  assert.equal(redact(`run --${'x'.repeat(60)}key ${QUERY}`), `run --${'x'.repeat(60)}key [blanked]`);
 
   // The Authorization header, with spaces where a client may put them.
   assert.equal(redact(`authorization:   Bearer   ${BEARER}`), 'authorization:   Bearer   [blanked]');
