@@ -301,12 +301,14 @@ const fixture = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.
 const TOKEN = 'gateway-token-for-the-tests-0123456789';
 // The policy of a calendar gateway: reading and writing an entry of one's own
 // runs, inviting somebody waits for the owner, and so does a cancellation.
+// The attendees are held wherever they stand: the server reads them inside
+// "body" and beside it.
 const POLICY = `default: approve
 allow: [get-calendar-view, list-calendar-events, get-calendar-event, create-calendar-event, update-calendar-event]
 approve: [cancel-calendar-event]
 hold_if:
-  create-calendar-event: [body.attendees]
-  update-calendar-event: [body.attendees]
+  create-calendar-event: ['**.attendees']
+  update-calendar-event: ['**.attendees']
 `;
 
 /** A gateway in front of the fake calendar server; `body` gets what a job needs and what a test checks. */
@@ -430,6 +432,38 @@ test('an entry that invites somebody waits for the owner once, however often the
     await admin(`/approvals/${cancelRequest}/approve`, 'POST');
     assert.equal(stored().events.length, 0);
     assert.deepEqual(await go({ cancel: true }), ['gone', '-']);
+  }));
+
+// ms-365-mcp-server takes a field of the event beside "body" too, and the
+// fake does the same. A model that flattens its arguments sends it so.
+const STRAY_JOB = `export default async function (ctx) {
+  const at = time => ({ dateTime: '2026-12-08T' + time + ':00', timeZone: 'W. Europe Standard Time' });
+  const attendees = [{ emailAddress: { address: 'someone@example.org' }, type: 'required' }];
+  const [tool, args] = ctx.params.update
+    ? ['update-calendar-event', { eventId: 'ev-1', body: { subject: 'Example_Changed' }, attendees }]
+    : ['create-calendar-event', { body: { subject: 'Example_Invitation', start: at('09:00'), end: at('10:00') }, attendees }];
+  return (await ctx.mcp('ms365').call(tool, args)).text.split('.')[0];
+}
+`;
+
+test('attendees that stand beside "body" wait for the owner too, on a new entry and on one that is there', () =>
+  withCalendar(async ({ gateways, admin, stored }) => {
+    const { recipesDir, dataDir, result } = jobDir('stray', STRAY_JOB);
+    const go = async params => {
+      const run = await runJob({ name: 'stray', recipesDir, dataDir, gateways, params, anthropic: null });
+      assert.equal(run.status, 'succeeded', run.error);
+      return result(run);
+    };
+    assert.equal(await go(), "Not done yet: create-calendar-event needs the owner's approval");
+    assert.equal(await go({ update: true }), "Not done yet: update-calendar-event needs the owner's approval");
+    assert.deepEqual(stored().events.map(e => [e.subject, e.attendees]), [['Znacht', undefined]], 'nothing was entered and nobody was added');
+    const waiting = (await admin('/approvals')).approvals.filter(a => a.status === 'pending');
+    assert.deepEqual(waiting.map(a => a.tool).sort(), ['create-calendar-event', 'update-calendar-event']);
+    // Approved, the server makes the invitation of it: this is what the hold is for.
+    await admin(`/approvals/${waiting.find(a => a.tool === 'create-calendar-event').id}/approve`, 'POST');
+    assert.deepEqual(stored().events.map(e => [e.subject, e.attendees?.[0].emailAddress.address]), [['Znacht', undefined], ['Example_Invitation', 'someone@example.org']]);
+  }, {
+    events: [{ subject: 'Znacht', start: { dateTime: '2026-12-05T19:00:00.0000000', timeZone: 'Europe/Zurich' }, end: { dateTime: '2026-12-05T21:00:00.0000000', timeZone: 'Europe/Zurich' } }],
   }));
 
 test('a job that holds a client already shares its session with the calendar', () =>
