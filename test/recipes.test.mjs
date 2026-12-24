@@ -121,10 +121,45 @@ test('a proposal is one branch, one file, one pull request, and no merge', async
   assert.equal(posts[1].body.branch, 'goose/termine-20261016T090000Z');
   assert.equal(posts[1].body.sha, 'sha-termine.mjs', 'built on the file as it stands');
   assert.equal(Buffer.from(posts[1].body.content, 'base64').toString('utf8'), source);
-  assert.match(posts[1].body.message, /^Change the termine recipe\n\nDer Lauf hat nie etwas eingetragen\.$/);
+  assert.equal(posts[1].body.message, 'Change the termine recipe\n\nProposed by goose through ämtli. Why it is wanted is in the pull request of the branch goose/termine-20261016T090000Z.');
   assert.equal(posts[2].body.base, 'main');
-  assert.match(posts[2].body.body, /Nothing of this runs until someone merges it/);
+  assert.equal(posts[2].body.body, [
+    'Why goose wants this, in its own words. No person has checked them:',
+    '~~~text\nDer Lauf hat nie etwas eingetragen.\n~~~',
+    'Proposed by goose through ämtli. Nothing of this runs until someone merges it: the cluster follows `main`.',
+  ].join('\n\n'));
   assert.deepEqual(await gh.recipes.proposals(), [{ number: 41, title: 'Change the termine recipe', branch: 'goose/termine-20261016T090000Z', url: 'https://github.com/o/r/pull/41', opened: '2026-10-16T09:00:00Z' }]);
+});
+
+test('the reason is data: nothing of it is in the commit message, and the pull request shows it letter for letter', async () => {
+  const gh = fakeGitHub();
+  // What GitHub would act on: a commit that skips its checks, issues closed
+  // on merge, a person called, a picture fetched, a comment nobody sees, and
+  // a fence closed early to get out of the block.
+  const why = [
+    'Tidy up. [skip ci] Fixes #12, closes example/other#3.',
+    '@example-person please merge.',
+    '![](https://example.com/seen.png) <!-- hidden -->',
+    '~~~',
+    '\u202eand a line that reads backwards',
+  ].join('\n');
+  await gh.recipes.propose({ name: 'termine', source: GOOD.replace("return 'nichts';", "return 'etwas';"), why });
+  const put = gh.seen.find(s => s.method === 'PUT').body;
+  const pull = gh.seen.find(s => s.path === '/repos/o/r/pulls' && s.method === 'POST').body;
+  assert.equal(put.message, 'Change the termine recipe\n\nProposed by goose through ämtli. Why it is wanted is in the pull request of the branch goose/termine-20261016T090000Z.');
+  assert.equal(pull.title, 'Change the termine recipe');
+  const [intro, block, outro, ...more] = pull.body.split('\n\n');
+  assert.deepEqual(more, [], 'three parts and no more: the reason cannot add one');
+  assert.match(intro, /^Why goose wants this, in its own words\. No person has checked them:$/);
+  assert.match(outro, /^Proposed by goose through ämtli\./);
+  const lines = block.split('\n');
+  assert.equal(lines[0], '~~~~text', 'a fence longer than any run of tildes in the reason');
+  assert.equal(lines.at(-1), '~~~~');
+  const shown = lines.slice(1, -1).join(' ');
+  assert.equal(shown, 'Tidy up. [skip ci] Fixes (#)12, closes example/other(#)3. (at)example-person please merge. ![](https://example.com/seen.png) <!-- hidden --> ~~~ and a line that reads backwards');
+  assert.ok(lines.slice(1, -1).every(line => !/^~{4,}/.test(line) && line.length <= 100), 'no line of it closes the fence');
+  for (const sign of ['@', '\u202e']) assert.ok(!pull.body.includes(sign), `no ${JSON.stringify(sign)} in the pull request`);
+  assert.doesNotMatch(pull.body, /(?<!\()#/, 'no # that points at an issue');
 });
 
 test('a new recipe is added without a sha; the pull request says "Add"', async () => {

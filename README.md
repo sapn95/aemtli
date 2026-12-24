@@ -453,6 +453,12 @@ what it asks for is never trusted on its word:
 - The token is a fine-grained one for that repository with Contents and Pull
   requests, **and no Workflows permission**: a proposal can then never change
   what CI runs, which is what would otherwise reach the CI secrets.
+- The reason goose gives is data. It stands in the pull request inside a
+  fence, where GitHub shows it letter for letter, with every `@` and `#`
+  written so that nobody is mentioned and nothing is referenced. The commit
+  message is written by the server alone, because GitHub acts on what a
+  commit says: it closes issues, and `[skip ci]` keeps the checks from
+  running.
 
 Settings: `RECIPES_REPO` (`owner/name`), `RECIPES_REPO_PATH`,
 `RECIPES_REPO_BRANCH` (`main`), `RECIPES_TOKEN_FILE`, and for a different

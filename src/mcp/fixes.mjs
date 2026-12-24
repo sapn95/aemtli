@@ -50,6 +50,7 @@ import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { MAX_VALUES, judgeFix, raiseValue, readDocuments, whyNotAManifest, yamlProblem } from './fix-judge.mjs';
 import { CLEAN, SHA, githubCall, notGreen, readChecks, readPages } from './github.mjs';
+import { cutTo, fenced, plain, wrap } from './words.mjs';
 
 /** Every branch of a fix begins with this; nothing else is ever merged here. */
 export const PREFIX = 'aemtli-fix/';
@@ -82,15 +83,6 @@ const DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
-/** `text` cut to `max` characters, never through the middle of one. */
-const cutTo = (text, max) => [...text].slice(0, max).join('');
-
-/**
- * Someone else's words as one plain line: no line break and no control or
- * invisible character, no @ that could call on someone, and no # that could
- * point at an issue.
- */
-const plain = (text, max) => cutTo(String(text ?? '').toWellFormed().replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').replaceAll('@', '(at)').replaceAll('#', '(#)').trim(), max).trim();
 /** What is echoed in a refusal: short, and on one line. */
 const brief = text => plain(text, 80);
 /** What GitHub or the judge said, as one sentence. */
@@ -99,27 +91,6 @@ const told = text => `${plain(text, 400).replace(/[.\s]+$/, '')}.`;
 const label = text => cutTo(String(text ?? '').replace(/[^A-Za-z0-9._-]/g, '_'), 63);
 /** "a", "a and b", "a, b and c". */
 const listed = names => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]);
-
-/** `text` in lines of at most `width`, broken at spaces. */
-function wrap(text, width) {
-  const lines = [''];
-  for (const part of text.split(' ')) {
-    if (lines.at(-1) && lines.at(-1).length + part.length + 1 > width) lines.push(part);
-    else lines[lines.length - 1] += `${lines.at(-1) ? ' ' : ''}${part}`;
-  }
-  return lines.join('\n');
-}
-
-/**
- * `text` as a block GitHub shows letter for letter: nothing in it is
- * Markdown, a link, a picture or a mention. The fence is longer than any run
- * of tildes in the text, so the text cannot close it.
- */
-function fenced(text) {
-  const longest = Math.max(2, ...[...text.matchAll(/~+/g)].map(m => m[0].length));
-  const fence = '~'.repeat(longest + 1);
-  return `${fence}text\n${wrap(text, 100)}\n${fence}`;
-}
 
 /** The line under a fix, read back: the last one counts, which is the one the server wrote. */
 function marker(body) {
