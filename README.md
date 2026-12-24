@@ -377,7 +377,9 @@ the name wherever it stands in the arguments, inside objects and lists at any
 depth. Use it unless the server is known to read one place only:
 ms-365-mcp-server also takes `attendees` beside `body` and puts it into the
 event, so a rule on `body.attendees` alone lets that invitation through. A
-tool that changes an entry needs the same rule as the one that makes it.
+tool that changes an entry needs the same rule as the one that makes it. A
+gateway of release 0.26.0 or earlier does not know `**` and refuses it when
+it starts; for this server it takes `[body.attendees, attendees]`.
 
 The example has one gateway, for [epost-mcp](https://github.com/sapn95/epost-mcp),
 in [`deploy/kubernetes/example/mcp-epost`](deploy/kubernetes/example/mcp-epost).
