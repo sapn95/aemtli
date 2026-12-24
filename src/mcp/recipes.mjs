@@ -10,6 +10,13 @@
 // should have no Workflows permission, so a proposal can never change what
 // CI runs.
 //
+// The reason the agent gives is data as well. It stands in the pull request
+// inside a fence, where GitHub shows it letter for letter, with every @ and #
+// written so that nobody is mentioned and nothing is referenced. The commit
+// message is written here alone: GitHub acts on what a commit says (it closes
+// issues, and "[skip ci]" keeps the checks from running at all), and with a
+// rebase merge the same message lands on the branch the cluster follows.
+//
 // Everything goes through the GitHub REST API, with a fine-grained token or
 // with the GitHub App's installation token narrowed to this one repository.
 
@@ -17,6 +24,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fenced, plain } from './words.mjs';
 
 /** A recipe's file name without its extension: what a CronJob calls it. */
 export const RECIPE_NAME = /^[a-z][a-z0-9-]{0,40}$/;
@@ -29,9 +37,6 @@ const MAX_WHY = 2000;
 // in the list is one the agent would make a second time.
 const PER_PAGE = 100;
 const MAX_PAGES = 5;
-
-/** The first line of a piece of text, trimmed, at most `max` characters. */
-const oneLine = (s, max) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 
 /**
  * What a recipe must carry to be one: the two header lines the UI reads, and
@@ -158,7 +163,7 @@ export function createRecipes({ repo, path, base = 'main', token, api = 'https:/
       if (bad) throw Object.assign(new Error(`not a recipe: ${bad}`), { status: 400 });
       const syntax = await checkSyntax(source);
       if (syntax) throw Object.assign(new Error(`the file does not parse:\n${syntax}`), { status: 400 });
-      const reason = oneLine(why, MAX_WHY);
+      const reason = plain(why, MAX_WHY);
       if (!reason) throw Object.assign(new Error('say why the change is wanted; it goes into the pull request'), { status: 400 });
 
       // What is there now, if anything: a new recipe has no sha to build on.
@@ -175,7 +180,8 @@ export function createRecipes({ repo, path, base = 'main', token, api = 'https:/
       await call('POST', `/repos/${repo}/git/refs`, { ref: `refs/heads/${head}`, sha: object.sha });
       try {
         await call('PUT', `/repos/${repo}/contents/${encodePath(fileOf(name))}`, {
-          message: `${current ? 'Change' : 'Add'} the ${name} recipe\n\n${reason}`,
+          // Nothing of the caller's: the name is letters, digits and dashes.
+          message: `${current ? 'Change' : 'Add'} the ${name} recipe\n\nProposed by goose through ämtli. Why it is wanted is in the pull request of the branch ${head}.`,
           content: Buffer.from(String(source)).toString('base64'),
           branch: head,
           ...(current ? { sha: current.sha } : {}),
@@ -184,7 +190,7 @@ export function createRecipes({ repo, path, base = 'main', token, api = 'https:/
           title: `${current ? 'Change' : 'Add'} the ${name} recipe`,
           head,
           base,
-          body: `${reason}\n\nProposed by goose through ämtli. Nothing of this runs until someone merges it: the cluster follows \`${base}\`.`,
+          body: `Why goose wants this, in its own words. No person has checked them:\n\n${fenced(reason)}\n\nProposed by goose through ämtli. Nothing of this runs until someone merges it: the cluster follows \`${base}\`.`,
         });
         return { name, branch: head, number: pull.number, url: pull.html_url, changed: Boolean(current) };
       } catch (err) {
