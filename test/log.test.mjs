@@ -160,6 +160,11 @@ test('blanking costs time in step with the text: a long word, a row of dashes, s
     'a word of dots': 'a.'.repeat(50_000),
     'a row of dashes': '-'.repeat(100_000),
     'one flag after the other': '--key'.repeat(1200),
+    // The same row, long and with a dot behind it, so that no flag in it has a
+    // value: a name without a bound would be read to the end of the run from
+    // each of them. The short row stays first: its time grew with the cube,
+    // and a pattern that does so again would take hours on this one.
+    'a long row of flags without a value': `${'--key'.repeat(40_000)}.`,
     'flags that hold nothing': '--abcdefgh'.repeat(20_000),
     'spaces after a header': `authorization:${' '.repeat(100_000)}`,
     'a word of many eyJ': `eyJ${'a'.repeat(11)}-`.repeat(13_000),
