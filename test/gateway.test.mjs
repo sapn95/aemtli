@@ -59,6 +59,58 @@ test('hold_if: an allowed call waits when an argument that makes it outward is f
   }
 });
 
+test('hold_if: "**.name" holds the argument wherever it stands, and lets the rest run', () => {
+  const who = [{ emailAddress: { address: 'someone@example.com' } }];
+  const p = parsePolicy("allow: [create-event, read_*]\nhold_if:\n  create-event: ['**.attendees']\n");
+  // One invitation in the shapes a server may take it in.
+  assert.equal(p.decide('create-event', { body: { subject: 'x', attendees: who } }), 'approve', 'inside body');
+  assert.equal(p.decide('create-event', { body: { subject: 'x' }, attendees: who }), 'approve', 'beside body');
+  assert.equal(p.decide('create-event', { subject: 'x', attendees: who }), 'approve', 'with no body at all');
+  assert.equal(p.decide('create-event', { events: [{ subject: 'x' }, { body: { Attendees: who } }] }), 'approve', 'in a list, in another spelling');
+  assert.equal(p.decide('create-event', { body: { attendees: [] }, ATTENDEES: 'someone@example.com' }), 'approve', 'an empty one does not hide a filled one');
+  // Nor when the empty one is met first: every key of that name is looked at.
+  assert.equal(p.decide('create-event', { attendees: [], body: { attendees: who } }), 'approve', 'an empty one above a filled one');
+  assert.equal(p.decide('create-event', { attendees: [], Attendees: who }), 'approve', 'an empty one beside a filled one in another spelling');
+  // What has to run without a question.
+  assert.equal(p.decide('create-event', { body: { subject: 'x', start: { dateTime: '2027-01-05T10:00:00' } } }), 'allow', 'an entry of his own');
+  assert.equal(p.decide('create-event', { body: { attendees: [] }, attendees: null }), 'allow', 'an empty list sends nothing');
+  assert.equal(p.decide('create-event', { body: { subject: 'attendees', note: ['no attendees'] } }), 'allow', 'the word as a value is not the argument');
+  assert.equal(p.decide('create-event', { body: { attendeesCount: 2, optionalAttendees: who } }), 'allow', 'only that name, not one that holds it');
+  assert.equal(p.decide('create-event', {}), 'allow');
+  assert.equal(p.decide('create-event'), 'allow', 'without arguments: what the tool is');
+  assert.equal(p.decide('read_x', { attendees: who }), 'allow', 'only the tools named');
+  // Arguments nested deeper than a function could call itself are read to the end.
+  let deep = { attendees: who };
+  for (let i = 0; i < 20_000; i += 1) deep = i % 2 ? [deep] : { inner: deep };
+  assert.equal(p.decide('create-event', { body: deep }), 'approve', 'however deep');
+  assert.deepEqual(p.holdsWhen('create-event'), ['**.attendees']);
+  assert.equal(parsePolicy("default: allow\nhold_if:\n  x: ['**.a', b.c]").decide('x', { list: [{ a: 1 }] }), 'approve', 'by default as well, next to a dotted path');
+  assert.equal(parsePolicy("deny: [x]\nhold_if:\n  x: ['**.a']").decide('x', { a: 1 }), 'deny', 'deny stays deny');
+  for (const bad of ["hold_if:\n  x: ['**']", "hold_if:\n  x: ['**.']", "hold_if:\n  x: ['**.a.b']", "hold_if:\n  x: ['a.**.b']", "hold_if:\n  x: ['*.a']", "hold_if:\n  x: ['**a']", "hold_if:\n  x: ['**.a b']"]) {
+    assert.throws(() => parsePolicy(bad), /must be a list of argument paths/, bad);
+  }
+});
+
+test("the README's example policy holds an invitation in both shapes the mail server takes", () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const example = /```yaml\n(# a gateway's policy\n[\s\S]*?)```/.exec(readme)?.[1];
+  assert.ok(example, 'the example policy is still in the README');
+  const p = parsePolicy(example);
+  const who = [{ emailAddress: { address: 'someone@example.com' }, type: 'required' }];
+  const entry = { subject: 'x', start: { dateTime: '2027-01-05T10:00:00', timeZone: 'UTC' }, end: { dateTime: '2027-01-05T11:00:00', timeZone: 'UTC' } };
+  assert.equal(p.decide('create-calendar-event', { body: { ...entry, attendees: who } }), 'approve', 'attendees inside body');
+  // ms-365-mcp-server puts a field that stands beside body into the event.
+  assert.equal(p.decide('create-calendar-event', { body: entry, attendees: who }), 'approve', 'attendees beside body');
+  assert.equal(p.decide('create-calendar-event', { body: entry }), 'allow', 'an entry of his own still runs');
+  // The rule the README names for a gateway that does not know "**" yet.
+  const before = /takes\s+`(\[body\.attendees, attendees\])`/.exec(readme)?.[1];
+  assert.ok(before, 'the rule for an earlier release is still in the README');
+  const earlier = parsePolicy(`allow: [create-calendar-event]\nhold_if:\n  create-calendar-event: ${before}\n`);
+  assert.equal(earlier.decide('create-calendar-event', { body: { ...entry, attendees: who } }), 'approve');
+  assert.equal(earlier.decide('create-calendar-event', { body: entry, attendees: who }), 'approve');
+  assert.equal(earlier.decide('create-calendar-event', { body: entry }), 'allow');
+});
+
 /** Starts a gateway on free ports with the fake server; `body` gets helpers. */
 async function withGateway(body, { policy = 'allow: [read_*]\napprove: [send_*]\ndeny: [secret_*]\n', env = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aemtli-gw-'));
@@ -241,12 +293,14 @@ test('a call is held for its arguments, and the tool says when', () =>
   withGateway(async ({ rpc, open, admin }) => {
     const sid = await open();
     const { tools } = (await rpc('tools/list', {}, sid)).body.result;
-    assert.match(tools.find(t => t.name === 'read_thing').description, /With body\.to filled in, it needs the owner's approval/);
+    assert.match(tools.find(t => t.name === 'read_thing').description, /With body\.to or cc \(anywhere in the arguments\) filled in, it needs the owner's approval/);
     assert.match((await rpc('tools/call', { name: 'read_thing', arguments: { id: '1' } }, sid)).body.result.content[0].text, /^read_thing/);
     const held = await rpc('tools/call', { name: 'read_thing', arguments: { body: { to: ['someone@example.com'] } } }, sid);
     assert.match(held.body.result.content[0].text, /^Not done yet: read_thing needs the owner's approval/);
     assert.equal((await admin('/approvals')).body.approvals[0].tool, 'read_thing');
-  }, { policy: 'allow: [read_*]\napprove: [send_*]\ndeny: [secret_*]\nhold_if:\n  read_thing: [body.to]\n' }));
+    const beside = await rpc('tools/call', { name: 'read_thing', arguments: { id: '1', copies: [{ CC: ['someone@example.com'] }] } }, sid);
+    assert.match(beside.body.result.content[0].text, /^Not done yet: read_thing needs the owner's approval/, 'a name at any depth is held by the gateway as well');
+  }, { policy: "allow: [read_*]\napprove: [send_*]\ndeny: [secret_*]\nhold_if:\n  read_thing: [body.to, '**.cc']\n" }));
 
 test('the tool list hides what is denied and says what needs approval', () =>
   withGateway(async ({ rpc, open }) => {
