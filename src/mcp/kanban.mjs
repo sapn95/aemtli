@@ -221,7 +221,9 @@ export function createKanban({ baseUrl, fetchImpl = fetch, as, userHeader, token
       try {
         await send(`/boards/${encodeURIComponent(want)}`);
       } catch (err) {
-        if (err.code === 'KANBAN_TOKEN') throw err;
+        // Neither a token that got nowhere nor a board that cannot check it
+        // right now says anything about which boards there are.
+        if (err.code === 'KANBAN_TOKEN' || (tokenFile && err.status === 503)) throw err;
         hidden = err.status === 403;
       }
     }
