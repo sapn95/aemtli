@@ -547,3 +547,8 @@ test('without a token file a 503 is not asked again', async t => {
   await assert.rejects(createKanban({ baseUrl: url, ...SERVICE }).boards(), err => err.message === 'the board answered 503: The workload token cannot be checked right now, try again.');
   assert.equal(seen.length, 1);
 });
+
+test('a 503 while one board is looked up is not taken for a missing board', async t => {
+  const { kanban } = await answering(t, [[200, []], UNCHECKED, UNCHECKED]);
+  await assert.rejects(kanban.readBoard('haus'), err => err.status === 503 && /was not refused/.test(err.message));
+});
