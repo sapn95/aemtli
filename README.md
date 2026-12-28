@@ -534,10 +534,57 @@ neither the API nor the identity.
 A card id is byge's own, 26 letters and digits. There is no tool to delete a
 card, a column or a board; that stays in the browser.
 
-byge runs with `AUTH_SERVICE_HEADER` and `AUTH_SERVICE_GROUP`. Every request
-from the gateway carries the header named in `KANBAN_USER_HEADER`, with
-`KANBAN_AS` as its value, and byge treats the caller as a member of that
-group. From v2.17 on, byge shows a board only to whom the board grants a
+The gateway has two ways to say who it is.
+
+With a workload token (a byge that takes one, in access mode, with
+`AUTH_WORKLOAD_AUDIENCE` and the pod's account allowed there),
+`KANBAN_TOKEN_FILE` names a projected service account token. The file is read
+for every request, because the kubelet renews it, and sent as
+`X-Workload-Token`. A file that is missing, empty, longer than 8 KiB or more
+than one line is an error that does not show what is in it, and nothing is
+sent. A redirect is not followed. `KANBAN_URL` is then `https://`, or
+`http://` to localhost or to a host ending in `.svc` or `.svc.cluster.local`.
+`KANBAN_AS` is optional here and only names the group in an error.
+
+byge answers 403 when it refuses the token and 503 with `Retry-After` when it
+cannot check it right now, and the error says which. A read that got 503 is
+asked once more after at most 5 seconds. A write is never repeated.
+
+The gateway pod mounts the token beside its own service account, with the
+board's audience:
+
+```yaml
+spec:
+  serviceAccountName: aemtli-mcp-kanban   # no rights in the cluster
+  automountServiceAccountToken: false
+  containers:
+    - name: gateway
+      env:
+        - name: KANBAN_TOKEN_FILE
+          value: /secrets/workload/token
+        - name: KANBAN_AS
+          value: aemtli
+      volumeMounts:
+        - name: workload-token            # no subPath, or it is never renewed
+          mountPath: /secrets/workload
+          readOnly: true
+  volumes:
+    - name: workload-token
+      projected:
+        defaultMode: 0440
+        sources:
+          - serviceAccountToken:
+              path: token
+              audience: byge
+              expirationSeconds: 600
+```
+
+Without it, byge runs with `AUTH_SERVICE_HEADER` and `AUTH_SERVICE_GROUP`.
+Every request from the gateway carries the header named in
+`KANBAN_USER_HEADER`, with `KANBAN_AS` as its value. While a board changes
+over, set both ways: both headers are sent.
+
+Either way byge treats the caller as a member of one group. From v2.17 on, byge shows a board only to whom the board grants a
 role. So the owner grants the group (here `aemtli`) write on every board goose
 should use: Settings, then Access, then the row "idp group". A board without
 that grant is missing from `kanban_list_boards`, and naming it gives an error
@@ -1029,9 +1076,11 @@ fixes server wants 1. Every other variable passes through to
 the MCP server, which is how it gets its credentials.
 
 `aemtli mcp-kanban`: `KANBAN_URL` (the byge board inside the cluster, e.g.
-`http://kanban.kanban.svc.cluster.local:17808`), and for byge's service
-identity `KANBAN_USER_HEADER` (byge's `AUTH_SERVICE_HEADER`) and `KANBAN_AS`
-(the group in byge's `AUTH_SERVICE_GROUP`, which each board grants).
+`http://kanban.kanban.svc.cluster.local:17808`), and for the identity
+`KANBAN_TOKEN_FILE` (a projected service account token) or, for byge's service
+header, `KANBAN_USER_HEADER` (byge's `AUTH_SERVICE_HEADER`) with `KANBAN_AS`
+(the group in byge's `AUTH_SERVICE_GROUP`, which each board grants). See
+[the kanban board](#the-kanban-board).
 
 `aemtli mcp-transport` needs no setting. `TRANSPORT_API` points it at
 another address of the same API (`https://transport.opendata.ch/v1`).

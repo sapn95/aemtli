@@ -5,9 +5,11 @@
 // those, and the API is the part it publishes as stable.
 //
 // Who is asking: the gateway reaches the board pod to pod, with no Cloudflare
-// assertion, and carries byge's service header (AUTH_SERVICE_HEADER) instead.
-// From byge v2.17 the board enforces grants, and that header makes the caller
-// a member of one group (AUTH_SERVICE_GROUP). The caller sees and changes only
+// assertion. It proves who it is with its service account token
+// (X-Workload-Token, from a file), or carries byge's service header
+// (AUTH_SERVICE_HEADER), or both while a board changes over. From byge v2.17
+// the board enforces grants, and either one makes the caller a member of one
+// group. The caller sees and changes only
 // the boards that grant that group a role, which the owner gives on each
 // board's access page. A board without that grant is invisible here, so a
 // missing board says how to grant it.
@@ -16,11 +18,71 @@
 // request from a server carries neither header and is let through; the
 // NetworkPolicy in front of the board is what keeps everything else out.
 
+import { open } from 'node:fs/promises';
+import { setTimeout } from 'node:timers/promises';
+
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 // byge's ids are 26 lower-case base32 characters; anything else is refused
 // before it goes into a path.
 const ID = /^[a-z0-9]{1,64}$/i;
 const MAX_HITS = 100;
+
+// The longest token byge reads (8 KiB), and what a token may be made of. A
+// value fetch will not take as a header is quoted in its error, so the shape
+// is checked here, before the value goes anywhere.
+const MAX_TOKEN = 8192;
+const TOKEN = /^[\w.-]+$/;
+// Where a token may go over plain http: this machine, or a Service inside the
+// cluster.
+const LOCAL = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function checkTokenAddress(base) {
+  const url = URL.canParse(base) ? new URL(base) : null;
+  const inside = url && (LOCAL.has(url.hostname) || url.hostname.endsWith('.svc') || url.hostname.endsWith('.svc.cluster.local'));
+  // The address is not repeated: it may carry a password.
+  if (url && !url.username && !url.password && (url.protocol === 'https:' || (url.protocol === 'http:' && inside))) return;
+  throw new Error('KANBAN_URL: with KANBAN_TOKEN_FILE it is https, or http to localhost or to a host ending in .svc or .svc.cluster.local, with no user in it');
+}
+
+/** The token in `path` as it is now. No error here says what the file holds. */
+async function workloadToken(path) {
+  const fail = why => {
+    throw Object.assign(new Error(`KANBAN_TOKEN_FILE ${path} ${why}`), { code: 'KANBAN_TOKEN' });
+  };
+  let text;
+  try {
+    const file = await open(path, 'r');
+    try {
+      // One byte more than is allowed is enough to know it is too much,
+      // and no more of a large file is read.
+      const { bytesRead, buffer } = await file.read(Buffer.alloc(MAX_TOKEN + 65), 0, MAX_TOKEN + 65, 0);
+      if (bytesRead > MAX_TOKEN + 64) fail('is too large to be a token');
+      text = buffer.toString('utf8', 0, bytesRead).trim();
+    } finally {
+      await file.close();
+    }
+  } catch (err) {
+    if (err.code === 'KANBAN_TOKEN') throw err;
+    fail(`cannot be read (${err.code ?? 'unreadable'})`);
+  }
+  if (!text) fail('is empty');
+  if (/[\r\n]/.test(text)) fail('holds more than one line');
+  if (text.length > MAX_TOKEN) fail('is too large to be a token');
+  if (!TOKEN.test(text)) fail('does not hold a token');
+  return text;
+}
+
+// byge's own words for the two ways a workload token gets nowhere: it was
+// looked at and refused (403), or it could not be looked at (503).
+const REFUSED = 'The workload token was refused.';
+const UNCHECKED = 'The workload token cannot be checked right now, try again.';
+// The longest a read waits for its second try, whatever Retry-After says.
+const MAX_WAIT_S = 5;
+
+const retryAfter = res => {
+  const s = res.headers?.get('retry-after') ?? '';
+  return /^\d+$/.test(s) ? Math.min(Number(s), MAX_WAIT_S) : 1;
+};
 
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0);
 
@@ -62,11 +124,16 @@ export function toSubtasks(list, existing = []) {
  * `userHeader` are byge's service identity: the header's value and its
  * name. byge reads only that the header is there; `as` names the group it
  * stands for, which is what the owner grants.
+ *
+ * `tokenFile` holds this pod's service account token, read for every request
+ * because the kubelet rotates it, and sent as X-Workload-Token. With it the
+ * header above is optional, and `as` alone only names the group.
  */
-export function createKanban({ baseUrl, fetchImpl = fetch, as, userHeader, timeoutMs = 15_000 }) {
-  if (Boolean(as) !== Boolean(userHeader)) throw new Error('KANBAN_AS and KANBAN_USER_HEADER go together: set both or neither');
+export function createKanban({ baseUrl, fetchImpl = fetch, as, userHeader, tokenFile, timeoutMs = 15_000, wait = setTimeout }) {
+  if (userHeader ? !as : as && !tokenFile) throw new Error('KANBAN_AS and KANBAN_USER_HEADER go together: set both or neither');
   const base = `${String(baseUrl).replace(/\/+$/, '')}/api/v1`;
-  const identity = as ? { [userHeader]: as } : {};
+  if (tokenFile) checkTokenAddress(base);
+  const identity = userHeader ? { [userHeader]: as } : {};
   const grantHint = `grant the group ${as ? `"${as}"` : 'of this service'} write on the board's access page (Settings, Access, as an idp group)`;
   // Calls that read a card and write it back run one after the other per
   // card, so two changes at once cannot undo each other.
@@ -86,16 +153,25 @@ export function createKanban({ baseUrl, fetchImpl = fetch, as, userHeader, timeo
     return run;
   }
 
-  /** One API call; the answer's JSON, or an error with byge's own reason. */
-  async function send(path, { method = 'GET', body } = {}) {
+  /**
+   * One API call; the answer's JSON, or an error with byge's own reason. With
+   * a token, a read that got 503 is asked once more. A write never is: not
+   * every 503 says that nothing was done.
+   */
+  async function send(path, { method = 'GET', body, again = Boolean(tokenFile) && method === 'GET' } = {}) {
+    const token = tokenFile ? await workloadToken(tokenFile) : null;
     const res = await fetchImpl(`${base}${path}`, {
       method,
       redirect: 'manual',
-      headers: { ...identity, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
+      headers: { ...identity, ...(token ? { 'x-workload-token': token } : {}), accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text();
+    if (res.status === 503 && again) {
+      await wait(retryAfter(res) * 1000);
+      return send(path, { method, body, again: false });
+    }
     let data;
     try {
       data = text ? JSON.parse(text) : null;
@@ -103,9 +179,17 @@ export function createKanban({ baseUrl, fetchImpl = fetch, as, userHeader, timeo
       data = null;
     }
     if (res.status >= 300) {
-      const reason = data?.error ? `${data.error}${data.field ? ` (${data.field})` : ''}` : text.trim().slice(0, 200) || res.statusText;
-      const err = new Error(`the board answered ${res.status}: ${reason}${res.status === 403 ? `; ${grantHint}` : ''}`);
+      // Whatever answered may repeat the request, so the token is blanked
+      // before the reason is cut, or half of it could stay.
+      const clean = s => (token ? String(s).replaceAll(token, '[token]') : String(s));
+      const reason = data?.error ? clean(`${data.error}${data.field ? ` (${data.field})` : ''}`) : clean(text.trim()).slice(0, 200) || clean(res.statusText);
+      // A grant is not what is missing when the token itself got nowhere.
+      const refused = Boolean(token) && res.status === 403 && data?.error === REFUSED;
+      let hint = res.status === 403 && !refused ? `; ${grantHint}` : '';
+      if (token && res.status === 503 && data?.error === UNCHECKED) hint = ` The token was not refused; the same call may work in ${retryAfter(res) || 1} s.`;
+      const err = new Error(`the board answered ${res.status}: ${reason}${hint}`);
       err.status = res.status;
+      if (refused) err.code = 'KANBAN_TOKEN';
       throw err;
     }
     return data;
@@ -137,6 +221,7 @@ export function createKanban({ baseUrl, fetchImpl = fetch, as, userHeader, timeo
       try {
         await send(`/boards/${encodeURIComponent(want)}`);
       } catch (err) {
+        if (err.code === 'KANBAN_TOKEN') throw err;
         hidden = err.status === 403;
       }
     }
