@@ -360,7 +360,7 @@ async function mcpGateway() {
 async function mcpKanban() {
   let kanban;
   try {
-    kanban = createKanban({ baseUrl: required('KANBAN_URL'), as: env.KANBAN_AS, userHeader: env.KANBAN_USER_HEADER });
+    kanban = createKanban({ baseUrl: required('KANBAN_URL'), as: env.KANBAN_AS, userHeader: env.KANBAN_USER_HEADER, tokenFile: env.KANBAN_TOKEN_FILE });
   } catch (err) {
     stop(err.message);
   }

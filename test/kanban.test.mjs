@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createKanban, kanbanTools, toSubtasks } from '../src/mcp/kanban.mjs';
 import { serveStdio } from '../src/mcp/stdio.mjs';
 import { jobCards } from '../src/run/cards.mjs';
@@ -323,4 +329,221 @@ test('every tool reaches the client with its arguments', async () => {
     ['moveCard', 'c1', 'c'], ['setSubtask', 'c1', 0], ['archiveCard', 'c1'], ['restoreCard', 'c1'], ['createBoard', 'n'],
   ]);
   assert.equal(calls[7][3], true);
+});
+
+const FIRST = 'header.first-token.signature';
+const SECOND = 'header.second-token.signature';
+
+/** A token file in a directory of its own, gone when the test is. */
+function tokenFile(t, content = `${FIRST}\n`) {
+  const dir = mkdtempSync(join(tmpdir(), 'aemtli-token-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'token');
+  if (content !== null) writeFileSync(path, content);
+  return path;
+}
+
+/** A board that records each request's headers and answers as told. */
+async function board(t, answer = () => [200, []]) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push({ path: req.url, headers: req.headers });
+    const [status, body, headers = {}] = answer(req);
+    res.writeHead(status, { 'content-type': 'application/json', ...headers });
+    res.end(typeof body === 'string' ? body : JSON.stringify(body));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { seen, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+test('the token file is read for every request, trimmed, and sent raw', async t => {
+  const { seen, url } = await board(t);
+  const path = tokenFile(t, `  ${FIRST}\n\n`);
+  const kanban = createKanban({ baseUrl: url, tokenFile: path });
+  await kanban.boards();
+  writeFileSync(path, SECOND);
+  await kanban.boards();
+  assert.deepEqual(seen.map(r => r.headers['x-workload-token']), [FIRST, SECOND]);
+  assert.ok(seen.every(r => !('x-byge-service' in r.headers) && !('authorization' in r.headers)));
+});
+
+test('a token file that cannot be used says why, without the content, and nothing is sent', async t => {
+  const { seen, url } = await board(t);
+  const cases = [
+    ['missing', null, /cannot be read \(ENOENT\)/],
+    ['empty', '', /is empty/],
+    ['only whitespace', ' \n\t\n', /is empty/],
+    ['two lines', 'secret-one\nsecret-two\n', /holds more than one line/],
+    ['a lone carriage return', 'secret-one\rsecret-two', /holds more than one line/],
+    ['one over 8 KiB', `secret${'a'.repeat(8187)}`, /is too large/],
+    ['far over 8 KiB', 'secret'.repeat(100_000), /is too large/],
+    ['not a token', 'secret one', /does not hold a token/],
+  ];
+  for (const [name, content, why] of cases) {
+    const path = tokenFile(t, content);
+    const kanban = createKanban({ baseUrl: url, tokenFile: path });
+    await assert.rejects(kanban.boards(), err => {
+      assert.match(err.message, why, name);
+      assert.ok(err.message.includes(path), name);
+      assert.doesNotMatch(err.message, /secret/, name);
+      return true;
+    });
+  }
+  assert.equal(seen.length, 0);
+});
+
+test('a token of exactly 8 KiB is taken', async t => {
+  const { seen, url } = await board(t);
+  await createKanban({ baseUrl: url, tokenFile: tokenFile(t, `${'a'.repeat(8192)}\n`) }).boards();
+  assert.equal(seen[0].headers['x-workload-token'].length, 8192);
+});
+
+test('a token file that goes wrong while a board is looked up is not taken for a missing board', async t => {
+  const path = tokenFile(t);
+  const { url } = await board(t, () => {
+    writeFileSync(path, '');
+    return [200, []];
+  });
+  await assert.rejects(createKanban({ baseUrl: url, tokenFile: path }).readBoard('haus'), /KANBAN_TOKEN_FILE .* is empty/);
+});
+
+test('a board that repeats the token does not get it into an error', async t => {
+  const answers = [
+    [403, { error: `refused ${FIRST}`, field: FIRST }],
+    [500, `${'x'.repeat(190)} ${FIRST}`],
+  ];
+  for (const answer of answers) {
+    const { url } = await board(t, () => answer);
+    await assert.rejects(createKanban({ baseUrl: url, tokenFile: tokenFile(t) }).boards(), err => {
+      assert.doesNotMatch(`${err.message}\n${err.stack}`, /header\./);
+      return true;
+    });
+  }
+});
+
+test('a tool error and the log carry neither the token nor the file', async t => {
+  const { url } = await board(t, () => [403, { error: `no, ${FIRST}` }]);
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const said = [];
+  let out = '';
+  output.on('data', chunk => { out += chunk; });
+  const answered = once(output, 'data');
+  const done = serveStdio({ name: 'k', version: '0', tools: kanbanTools(createKanban({ baseUrl: url, tokenFile: tokenFile(t) })), input, output, log: (message, fields) => said.push(JSON.stringify([message, fields])) });
+  input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kanban_list_boards', arguments: {} } })}\n`);
+  await Promise.all([done, answered]);
+  assert.match(out, /answered 403/);
+  assert.equal(said.length, 1);
+  assert.doesNotMatch(out + said.join(''), /first-token/);
+});
+
+test('a redirect is not followed with the token', async t => {
+  const elsewhere = await board(t);
+  for (const status of [301, 302, 307, 308]) {
+    const { url } = await board(t, () => [status, '', { location: `${elsewhere.url}/api/v1/boards` }]);
+    await assert.rejects(createKanban({ baseUrl: url, tokenFile: tokenFile(t) }).boards(), new RegExp(`answered ${status}`));
+  }
+  assert.equal(elsewhere.seen.length, 0);
+});
+
+test('with a token file, plain http goes to this machine or into the cluster only', () => {
+  const make = baseUrl => () => createKanban({ baseUrl, tokenFile: '/nowhere' });
+  for (const url of [
+    'http://localhost:17808', 'http://127.0.0.1', 'http://[::1]:1', 'http://kanban.kanban.svc:17808',
+    'http://kanban.kanban.svc.cluster.local:17808/', 'HTTP://KANBAN.NS.SVC', 'https://kanban.example.com',
+  ]) assert.doesNotThrow(make(url), url);
+  for (const url of [
+    'http://kanban.example.com', 'http://x.svc.example.com', 'http://x.svc.cluster.local.example.com',
+    'http://xsvc', 'http://x-svc.cluster.local', 'http://x.cluster.local', 'http://localhost.example.com',
+    'http://x.svc@example.com', 'http://example.com/.svc', 'http://example.com?h=.svc', 'http://example.com#.svc',
+    'http://example.com\\@x.svc', 'ftp://x.svc', 'x.svc:17808', 'not an address',
+  ]) assert.throws(make(url), /KANBAN_URL: with KANBAN_TOKEN_FILE/, url);
+  // Put together from parts: written out it reads as a mail address.
+  const withUser = ['https://someone:', 'hunter2', '@', 'x.svc'].join('');
+  assert.throws(make(withUser), err => !err.message.includes('hunter2'));
+  // Without a token file the address is taken as before.
+  assert.doesNotThrow(() => createKanban({ baseUrl: 'http://kanban.example.com' }));
+});
+
+test('while a board changes over, the service header and the token are both sent', async t => {
+  const { seen, url } = await board(t);
+  await createKanban({ baseUrl: url, tokenFile: tokenFile(t), ...SERVICE }).boards();
+  assert.equal(seen[0].headers['x-byge-service'], 'aemtli');
+  assert.equal(seen[0].headers['x-workload-token'], FIRST);
+});
+
+test('with a token file KANBAN_AS alone names the group, and the header still needs a value', async t => {
+  const { seen, url } = await board(t, () => [403, { error: 'forbidden' }]);
+  const kanban = createKanban({ baseUrl: url, tokenFile: tokenFile(t), as: 'aemtli' });
+  await assert.rejects(kanban.boards(), /grant the group "aemtli"/);
+  assert.ok(!('x-byge-service' in seen[0].headers));
+  assert.throws(() => createKanban({ baseUrl: url, tokenFile: '/nowhere', userHeader: 'X-Byge-Service' }), /go together/);
+  assert.throws(() => createKanban({ baseUrl: url, as: 'aemtli' }), /go together/);
+});
+
+test('aemtli mcp-kanban reads KANBAN_TOKEN_FILE', () => {
+  const bin = new URL('../bin/aemtli.mjs', import.meta.url).pathname;
+  const run = spawnSync(process.execPath, [bin, 'mcp-kanban'], { input: '', encoding: 'utf8', env: { PATH: process.env.PATH, KANBAN_URL: 'http://kanban.example.com', KANBAN_TOKEN_FILE: '/nowhere' } });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stdout + run.stderr, /KANBAN_URL: with KANBAN_TOKEN_FILE/);
+});
+
+const UNCHECKED = [503, { error: 'The workload token cannot be checked right now, try again.' }, { 'retry-after': '3' }];
+
+/** A client of a board that answers in turn as listed, and the waits it asked for. */
+async function answering(t, answers) {
+  const { seen, url } = await board(t, () => answers.shift() ?? [200, []]);
+  const path = tokenFile(t);
+  const waits = [];
+  const wait = async ms => {
+    waits.push(ms);
+    writeFileSync(path, SECOND);
+  };
+  return { seen, waits, kanban: createKanban({ baseUrl: url, tokenFile: path, wait }) };
+}
+
+test('a read that got 503 is asked once more, after Retry-After, with the token as it is then', async t => {
+  const { seen, waits, kanban } = await answering(t, [UNCHECKED]);
+  assert.deepEqual(await kanban.boards(), []);
+  assert.deepEqual(waits, [3000]);
+  assert.deepEqual(seen.map(r => r.headers['x-workload-token']), [FIRST, SECOND]);
+});
+
+test('the second 503 is the answer, and says the token was not refused', async t => {
+  const { seen, waits, kanban } = await answering(t, [UNCHECKED, UNCHECKED, UNCHECKED]);
+  await assert.rejects(kanban.boards(), err => err.status === 503 && /was not refused; the same call may work in 3 s/.test(err.message));
+  assert.equal(seen.length, 2);
+  assert.equal(waits.length, 1);
+});
+
+test('the wait is short whatever Retry-After says, and another 503 is not called a token matter', async t => {
+  for (const [header, ms] of [['3600', 5000], ['soon', 1000], [undefined, 1000]]) {
+    const other = [503, 'upstream is gone', header ? { 'retry-after': header } : {}];
+    const { waits, kanban } = await answering(t, [other, other]);
+    await assert.rejects(kanban.boards(), err => err.message === 'the board answered 503: upstream is gone');
+    assert.deepEqual(waits, [ms]);
+  }
+});
+
+test('a write that got 503 is not sent again', async t => {
+  const { seen, waits, kanban } = await answering(t, [[200, []], UNCHECKED]);
+  await assert.rejects(kanban.createBoard('Haus'), /answered 503/);
+  assert.deepEqual(seen.map(r => r.path), ['/api/v1/boards', '/api/v1/boards']);
+  assert.equal(waits.length, 0);
+});
+
+test('a refused token is not answered with a hint about grants, nor taken for a hidden board', async t => {
+  const refused = [403, { error: 'The workload token was refused.' }];
+  const { seen, kanban } = await answering(t, [refused]);
+  await assert.rejects(kanban.boards(), err => err.message === 'the board answered 403: The workload token was refused.');
+  assert.equal(seen.length, 1);
+  const later = await answering(t, [[200, []], refused]);
+  await assert.rejects(later.kanban.readBoard('haus'), /The workload token was refused/);
+});
+
+test('without a token file a 503 is not asked again', async t => {
+  const { seen, url } = await board(t, () => UNCHECKED);
+  await assert.rejects(createKanban({ baseUrl: url, ...SERVICE }).boards(), err => err.message === 'the board answered 503: The workload token cannot be checked right now, try again.');
+  assert.equal(seen.length, 1);
 });
