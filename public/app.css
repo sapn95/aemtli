@@ -24,6 +24,12 @@
   --rule: #d5dde4;
   --square: 22px;
   --strip: 19rem;
+  /* How wide the page runs. Reading pages keep a line one can read; the
+     chart and the chat get the room a wide screen has (see below). */
+  --page: 68rem;
+  /* The Run now column: one width for the rows and the row of day names,
+     or the strips would not stand under the days. */
+  --act: 6.5rem;
   color-scheme: light;
 }
 
@@ -69,7 +75,7 @@ a:hover { text-decoration-thickness: 2px; }
 
 .top {
   display: flex; align-items: baseline; gap: 2rem;
-  max-width: 68rem; margin: 0 auto; padding: 1.25rem 1.25rem 0.75rem;
+  max-width: var(--page); margin: 0 auto; padding: 1.25rem 1.25rem 0.75rem;
 }
 .wordmark {
   font-weight: 800; font-size: 1.75rem; letter-spacing: -0.03em;
@@ -83,8 +89,19 @@ a:hover { text-decoration-thickness: 2px; }
 /* A word longer than the line (a URL in a description, a model's name)
    breaks rather than widening the page. break-word, not anywhere: it leaves
    the widths a grid or a flex row works out alone. */
-main { max-width: 68rem; margin: 0 auto; padding: 0.5rem 1.25rem 3rem; overflow-wrap: break-word; }
-footer { max-width: 68rem; margin: 0 auto; padding: 1rem 1.25rem 2rem; color: var(--pencil); font-size: 0.8125rem; }
+main { max-width: var(--page); margin: 0 auto; padding: 0.5rem 1.25rem 3rem; overflow-wrap: break-word; }
+footer { max-width: var(--page); margin: 0 auto; padding: 1rem 1.25rem 2rem; color: var(--pencil); font-size: 0.8125rem; }
+
+/* The chart and the chat are what a wide screen is for. */
+body:has(.plan, .chat-page) { --page: 90rem; }
+
+/* The number of held calls beside Approvals: the amber of what waits. */
+.badge {
+  display: inline-block; min-width: 1.25rem; margin-left: 0.2rem; padding: 0 0.35rem;
+  border-radius: 999px; background: var(--amber); color: var(--sheet);
+  font-size: 0.75rem; font-weight: 700; line-height: 1.25rem; text-align: center; vertical-align: 0.1em;
+}
+.badge[hidden] { display: none; }
 
 h1 { font-size: 2rem; line-height: 1.15; font-weight: 750; letter-spacing: -0.02em; margin: 0 0 0.25rem; }
 h2 { font-size: 1.25rem; font-weight: 700; margin: 2.5rem 0 0.75rem; }
@@ -129,7 +146,7 @@ h2 { font-size: 1.25rem; font-weight: 700; margin: 2.5rem 0 0.75rem; }
 .chore, .week-head {
   display: grid;
   grid-template-areas: "head strip meta act";
-  grid-template-columns: minmax(14rem, 2fr) var(--strip) minmax(9.5rem, 1fr) auto;
+  grid-template-columns: minmax(14rem, 2fr) var(--strip) minmax(9.5rem, 1fr) var(--act);
   gap: 0 1.5rem;
 }
 .chore { align-items: center; padding: 0.75rem 0; border-top: 1px solid var(--rule); }
@@ -211,11 +228,26 @@ a.mark:hover { text-decoration: underline; }
 .mark.due { width: 0.55rem; height: 0.55rem; border: 1.5px solid var(--royal); border-radius: 50%; }
 .mark.none { width: 0.25rem; height: 0.25rem; border-radius: 50%; background: var(--squares); }
 
-.meta { grid-area: meta; display: flex; flex-direction: column; gap: 0.1rem; font-size: 0.875rem; min-width: 0; }
-.meta .next { font-weight: 650; }
-.meta .last a { color: var(--pencil); text-decoration: none; }
-.meta .last a:hover { text-decoration: underline; }
-.act { grid-area: act; }
+.chore .meta { grid-area: meta; display: flex; flex-direction: column; gap: 0.1rem; font-size: 0.875rem; min-width: 0; }
+.chore .meta .next { font-weight: 650; }
+.chore .meta .last a { color: var(--pencil); text-decoration: none; }
+.chore .meta .last a:hover { text-decoration: underline; }
+.act { grid-area: act; justify-self: end; }
+
+/* Something that goes on now: amber like a running status, with a dot that
+   breathes so the eye finds it, and the teacher's red once it runs well past
+   its usual time. */
+.elapsed, .starting { color: var(--amber); font-variant-numeric: tabular-nums; }
+.elapsed::before, .starting::before, .working::before {
+  content: ""; display: inline-block; width: 0.5em; height: 0.5em; margin-right: 0.4em;
+  border-radius: 50%; background: currentColor; vertical-align: 0.1em;
+  animation: breathe 1.6s ease-in-out infinite;
+}
+.elapsed.late { color: var(--redpen); }
+.runs .took .elapsed::before { display: none; }
+@keyframes breathe { 50% { opacity: 0.25; } }
+/* The mark of today's run while it goes on breathes with it. */
+.mark.running { animation: breathe 1.6s ease-in-out infinite; }
 /* A small button: the strip is what the eye should land on. */
 .act .run { padding: 0.3rem 0.75rem; font-size: 0.875rem; border-width: 1px; }
 
@@ -307,7 +339,7 @@ button:disabled { background: transparent; border-color: var(--rule); color: var
 
 .runs { list-style: none; margin: 0; padding: 0; }
 .runs li a {
-  display: grid; grid-template-columns: 11rem 5.5rem minmax(0, 1fr) 4.5rem; gap: 1rem;
+  display: grid; grid-template-columns: 11rem 9rem minmax(0, 1fr) auto; gap: 1rem;
   padding: 0.6rem 0; border-top: 1px solid var(--rule);
   color: var(--ink); text-decoration: none;
 }
@@ -383,7 +415,7 @@ button:disabled { background: transparent; border-color: var(--rule); color: var
 .chat-side #new { width: 100%; margin-bottom: 0.75rem; border-color: var(--royal); }
 /* The list's own button folds it away on a phone; a wide screen has room. */
 #toggle-list { display: none; }
-.chats-list { list-style: none; margin: 0; padding: 0; max-height: 70vh; overflow-y: auto; }
+.chats-list { list-style: none; margin: 0; padding: 0; max-height: calc(100dvh - 15rem); overflow-y: auto; }
 .chat-item { display: flex; flex-direction: column; padding: 0.45rem 0.5rem; border-radius: 5px; color: var(--ink); text-decoration: none; }
 .chat-item:hover { background: var(--royal-soft); }
 .chat-item.open { background: var(--royal-soft); box-shadow: inset 2px 0 var(--royal); }
@@ -431,9 +463,14 @@ button:disabled { background: transparent; border-color: var(--rule); color: var
 .chat-bar label { color: var(--pencil); font-size: 0.875rem; display: flex; align-items: center; gap: 0.5rem; }
 select { font: inherit; color: var(--ink); background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; padding: 0.35rem 0.5rem; }
 .state { color: var(--pencil); font-size: 0.875rem; margin: 0.75rem 0; }
+.working { color: var(--amber); font-size: 0.875rem; font-weight: 600; margin: -0.5rem 0 0.75rem; font-variant-numeric: tabular-nums; }
+.working[hidden] { display: none; }
 
+/* The conversation takes the height the screen has, less what sits above
+   and below it (the menu, the bar, the box to write in), so the box to write
+   in is always in view and only the conversation scrolls. */
 .chat {
-  min-height: 45vh; max-height: 62vh; overflow-y: auto;
+  height: max(18rem, calc(100dvh - 22rem)); overflow-y: auto;
   display: flex; flex-direction: column; gap: 0.75rem;
   padding: 1rem; background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px;
 }
@@ -506,7 +543,7 @@ body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-ins
 
 /* Between a phone and a full screen: narrower columns before anything stacks. */
 @media (max-width: 960px) {
-  .chore, .week-head { grid-template-columns: minmax(11rem, 1.5fr) var(--strip) minmax(8.5rem, 1fr) auto; gap: 0 1rem; }
+  .chore, .week-head { grid-template-columns: minmax(11rem, 1.5fr) var(--strip) minmax(8.5rem, 1fr) var(--act); gap: 0 1rem; }
 }
 
 @media (max-width: 760px) {
@@ -531,15 +568,14 @@ body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-ins
     align-items: start;
     padding: 0.9rem 0;
   }
-  .meta { align-items: baseline; }
+  .chore .meta { align-items: baseline; }
   .act { justify-self: end; align-self: center; }
   .head .name { font-size: 1.125rem; }
   .strip .dow { display: block; }
   .strip .day { min-height: 3.1rem; }
   /* Side by side while they fit, and no dangling separator when they do not. */
-  .meta { flex-direction: row; flex-wrap: wrap; gap: 0 0.9rem; }
+  .chore .meta { flex-direction: row; flex-wrap: wrap; gap: 0 0.9rem; }
 
-  .chore .desc { display: none; }
   .runs li a { grid-template-columns: minmax(0, 1fr) auto; }
   .runs .took, .runs .trigger { display: none; }
   h2 { margin-top: 1.75rem; }
@@ -569,7 +605,7 @@ body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-ins
   .chat-bar label { flex: 1; }
   .chat-bar select { flex: 1; min-width: 0; }
   #new { padding: 0.35rem 0.7rem; font-size: 0.875rem; border-width: 1px; }
-  .chat { min-height: 0; max-height: none; overflow: visible; padding: 0.75rem; }
+  .chat { height: auto; overflow: visible; padding: 0.75rem; }
   .composer {
     position: sticky; bottom: 0; z-index: 2; background: var(--paper);
     margin-top: 0.5rem; padding: 0.6rem 0 calc(0.6rem + env(safe-area-inset-bottom));

@@ -1,15 +1,21 @@
 import { addCopyButtons } from './copy.js';
 import { registerServiceWorker } from './install.js';
-import { autoRefresh } from './refresh.js';
+import { autoRefresh, expectNews } from './refresh.js';
+import { countUp, span } from './elapsed.js';
+import { showPending } from './badge.js';
 
 // The page as the server sent it, read before anything below changes it
 // (copy buttons, the search filter), so refresh.js can tell news from that.
 const served = document.querySelector('main')?.innerHTML ?? '';
 
 registerServiceWorker();
+showPending();
+countUp();
 
 // "Run now" buttons on the dashboard and the recipe page. The server checks
-// that the request is same-origin; this only has to make it and say how it went.
+// that the request is same-origin; this only has to make it and say how it
+// went. The chore's row says at once that it is starting, and the page looks
+// often until the run shows up and again until it is done.
 const notice = document.getElementById('notice');
 
 // The run's answer, goose's log and a held call's long arguments.
@@ -25,7 +31,17 @@ for (const button of document.querySelectorAll('button.run')) {
     try {
       const res = await fetch(`/api/recipes/${encodeURIComponent(recipe)}/run`, { method: 'POST' });
       const body = await res.json().catch(() => ({}));
-      if (notice) notice.textContent = res.ok ? `Started ${recipe}. The page shows how it went once it is done.` : `${recipe} did not start: ${body.error ?? res.status}`;
+      if (notice) notice.textContent = res.ok ? `Started ${recipe}. This page follows it and shows how it went.` : `${recipe} did not start: ${body.error ?? res.status}`;
+      if (res.ok) {
+        expectNews();
+        const next = button.closest('li.chore')?.querySelector('.next');
+        if (next) {
+          const word = document.createElement('span');
+          word.className = 'starting';
+          word.textContent = 'starting';
+          next.replaceChildren(word);
+        }
+      }
     } catch (err) {
       if (notice) notice.textContent = `${recipe} did not start: ${err.message}`;
       button.disabled = false;
@@ -78,7 +94,20 @@ for (const button of document.querySelectorAll('button.approve, button.reject'))
     const say = card.querySelector('.say-text')?.value.trim() ?? '';
     const chat = card.querySelector('.say-chat')?.value ?? '';
     for (const b of card.querySelectorAll('.decide button')) b.disabled = true;
-    outcome.textContent = verb === 'approve' ? 'Running…' : 'Rejecting…';
+    // An approved call runs before the gateway answers, which can take a
+    // while (a letter to fetch, a portal to log in to). The words count up
+    // so a slow call does not look like a stuck page; they keep ending in
+    // "…", which tells refresh.js to leave the page alone meanwhile.
+    const started = Date.now();
+    const doing = verb === 'approve' ? 'Running' : 'Rejecting';
+    const tell = () => {
+      const took = Date.now() - started;
+      outcome.textContent = took < 3000 ? `${doing}…`
+        : took < 20_000 ? `${doing}, ${span(took)} so far…`
+          : `Still ${doing.toLowerCase()} after ${span(took)}. Some calls take a minute; it keeps going…`;
+    };
+    tell();
+    const counting = setInterval(tell, 1000);
     try {
       const res = await fetch(`/api/approvals/${encodeURIComponent(button.dataset.gateway)}/${encodeURIComponent(button.dataset.id)}/${verb}`, {
         method: 'POST',
@@ -86,6 +115,7 @@ for (const button of document.querySelectorAll('button.approve, button.reject'))
         body: JSON.stringify(say ? { say, chat } : {}),
       });
       const body = await res.json().catch(() => ({}));
+      clearInterval(counting);
       if (res.status === 409) {
         outcome.textContent = 'Someone already decided this one. The page shows how in a moment.';
         settle(card, 'decided');
@@ -103,6 +133,7 @@ for (const button of document.querySelectorAll('button.approve, button.reject'))
         settle(card, body.status, result);
       }
     } catch {
+      clearInterval(counting);
       // The connection dropped; the call may have run anyway. Not offering the
       // buttons again keeps it from running twice.
       outcome.textContent = 'No answer. It may have run: look on the Approvals page before trying again.';
@@ -230,6 +261,35 @@ for (const star of document.querySelectorAll('button.fav')) {
       star.disabled = false;
     }
   });
+}
+
+// The log of a run that goes on: asked for every few seconds and shown as
+// it grows, kept at its end unless the reader scrolled up. Once the run is
+// done the page loads anew, for the answer (refresh.js would too, a little
+// later).
+const follow = document.querySelector('details.log[data-follow]');
+if (follow) {
+  const pre = follow.querySelector('pre');
+  const look = async () => {
+    try {
+      const res = await fetch(follow.dataset.follow, { cache: 'no-store' });
+      if (res.redirected) return location.reload();
+      if (!res.ok) return;
+      const { done, log: text } = await res.json();
+      if (done) return location.reload();
+      const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+      if (text && text !== pre.textContent) {
+        pre.textContent = text;
+        if (atEnd) pre.scrollTop = pre.scrollHeight;
+      }
+    } catch {
+      // Offline for the moment: the next look tries again.
+    } finally {
+      setTimeout(look, 3000);
+    }
+  };
+  pre.scrollTop = pre.scrollHeight;
+  setTimeout(look, 3000);
 }
 
 autoRefresh(served);

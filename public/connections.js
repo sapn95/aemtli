@@ -7,8 +7,10 @@
 
 import { registerServiceWorker } from './install.js';
 import { setUpPush } from './push.js';
+import { showPending } from './badge.js';
 
 registerServiceWorker();
+showPending();
 
 const POLL_MS = 10_000;
 // As long as Microsoft keeps a device code, and as long as the gateway keeps

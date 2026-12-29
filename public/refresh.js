@@ -8,13 +8,31 @@
 // text selected, a request still running, or anything touched in the last
 // minute, so that an outcome just shown is not wiped before it is read.
 
+//
+// While something runs (a counter from elapsed.js, or a run just started
+// here) it looks every few seconds instead, so a run that ends shows its
+// outcome soon after, not half a minute later.
+
 const EVERY_MS = 30_000;
+const SOON_MS = 5_000;
 const QUIET_MS = 60_000;
+// After "Run now": how long to look often for the run to show up.
+const STARTING_MS = 120_000;
 
 // Text that changes with the clock alone, such as "in 5 min" for a chore's
-// next run. Left out of the comparison, or an idle dashboard would reload
-// every minute for nothing.
-const CLOCK = '.next';
+// next run, and the log of a run that goes on, which the page follows by
+// itself. Left out of the comparison, or the page would reload for nothing.
+const CLOCK = '.next, details.log pre';
+
+let starting = 0;
+
+/**
+ * Says that something was just started here: look often for a while, and
+ * do not count the click that started it as the reader being busy.
+ */
+export function expectNews() {
+  starting = Date.now();
+}
 
 /** A page's <main> as the browser serialises it, without the clock's text. */
 function content(html) {
@@ -37,10 +55,14 @@ export function autoRefresh(original) {
 
   const busy = () => {
     const active = document.activeElement;
-    return Date.now() - touched < QUIET_MS
+    // The click on "Run now" is not reading: the outcome it waits for is
+    // what the reload brings.
+    const quietSince = starting > touched - 1000 ? 0 : touched;
+    return Date.now() - quietSince < QUIET_MS
       || Boolean(active?.matches('input, textarea, select, [contenteditable]'))
       || [...main.querySelectorAll('input:not([type]), input[type=text], input[type=search], textarea')].some(field => field.value.trim())
-      || Boolean(main.querySelector('details[open]'))
+      // The log of a run that goes on is open by itself and follows the run.
+      || Boolean(main.querySelector('details[open]:not([data-follow])'))
       || Boolean(String(window.getSelection?.() ?? '').trim())
       // An outcome that ends in "…" is a request still on its way.
       || [...main.querySelectorAll('.outcome, #notice, #ask-outcome')].some(p => p.textContent.trim().endsWith('…'));
@@ -62,6 +84,11 @@ export function autoRefresh(original) {
     }
   }
 
-  setInterval(look, EVERY_MS);
+  const often = () => Date.now() - starting < STARTING_MS || Boolean(main.querySelector('[data-since]'));
+  const loop = async () => {
+    await look();
+    setTimeout(loop, often() ? SOON_MS : EVERY_MS);
+  };
+  setTimeout(loop, often() ? SOON_MS : EVERY_MS);
   document.addEventListener('visibilitychange', look);
 }

@@ -12,7 +12,7 @@ import { jobMeta } from '../run/meta.mjs';
 import { APPROVAL_ID } from '../gateway/approvals.mjs';
 import { LABEL_RECIPE, jobRunning } from './k8s.mjs';
 import { listRuns, readRun, readRunFile, readRunAttachment, writeJsonAtomic, RECIPE_NAME, RUN_ID } from '../store/runs.mjs';
-import { layout, dashboard, recipePage, runPage, chatPage, approvalsPage, connectionsPage, offlinePage, manifest } from './pages.mjs';
+import { layout, dashboard, recipePage, runPage, chatPage, approvalsPage, connectionsPage, offlinePage, manifest, typicalMs, LOG_CHARS } from './pages.mjs';
 import { iconPng } from './icon.mjs';
 import { readAccount, readLogin } from './approvals.mjs';
 import { runPrompt, QUESTION_CHARS } from './ask.mjs';
@@ -26,6 +26,8 @@ const STATIC = {
   'chat.js': 'text/javascript',
   'connections.js': 'text/javascript',
   'copy.js': 'text/javascript',
+  'elapsed.js': 'text/javascript',
+  'badge.js': 'text/javascript',
   'push.js': 'text/javascript',
   'install.js': 'text/javascript',
   'refresh.js': 'text/javascript',
@@ -148,6 +150,7 @@ export function createApp(deps) {
         nextRun: suspended ? null : next,
         running,
         lastRun: runs[0] ?? null,
+        typicalMs: typicalMs(runs),
         favorite: starred.has(name),
         week: weekCells(cron, runs, timeZone),
       };
@@ -494,6 +497,13 @@ export function createApp(deps) {
       writeJsonAtomic(favouritesFile, [...names].sort().slice(0, 500));
       return send(res, 200, 'application/json', JSON.stringify({ favorite: star[2] === 'on' }));
     }
+    // How many calls wait for the owner, for the number beside Approvals in
+    // the menu and on the app's icon (badge.js). A gateway that does not
+    // answer counts as none: the Approvals page says which one it was.
+    if (req.method === 'GET' && path === '/api/approvals/count') {
+      const waiting = gateways?.configured ? await gateways.pending() : NONE;
+      return sendJson(res, 200, { pending: waiting.items.length });
+    }
     const decision = path.match(/^\/api\/approvals\/([a-z0-9-]+)\/([^/]+)\/(approve|reject)$/);
     if (req.method === 'POST' && decision && APPROVAL_ID.test(decision[2])) {
       if (!sameOrigin(req)) return crossSite(res);
@@ -547,7 +557,16 @@ export function createApp(deps) {
       if (!record) return send(res, 404, 'text/plain', 'no such run');
       const result = renderMarkdown(readRunFile(dataDir, run[1], run[2], 'result.md'));
       const { title } = recipeMeta(recipesDir, run[1]);
-      return page(res, user, `${title} run`, runPage(record, title, result, readRunFile(dataDir, run[1], run[2], 'run.log'), displayZone, Boolean(chats)));
+      const typical = record.status === 'running' ? typicalMs(listRuns(dataDir, run[1], 50)) : null;
+      return page(res, user, `${title} run`, runPage(record, title, result, readRunFile(dataDir, run[1], run[2], 'run.log'), displayZone, Boolean(chats), typical));
+    }
+    // The end of a run's log, for the run page to follow while the run goes
+    // on. `done` tells the page when to load itself anew for the answer.
+    const tail = path.match(/^\/recipes\/([^/]+)\/runs\/([^/]+)\/log$/);
+    if (req.method === 'GET' && tail && RECIPE_NAME.test(tail[1]) && RUN_ID.test(tail[2])) {
+      const record = readRun(dataDir, tail[1], tail[2]);
+      if (!record) return sendJson(res, 404, { error: 'no such run' });
+      return sendJson(res, 200, { done: record.status !== 'running', log: readRunFile(dataDir, tail[1], tail[2], 'run.log').slice(-LOG_CHARS) });
     }
     // A conversation about one run: the run goes in front of the question, so
     // goose has what it wrote without anyone pasting it.
