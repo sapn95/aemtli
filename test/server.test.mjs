@@ -10,6 +10,7 @@ import { startServer } from '../src/web/server.mjs';
 import { createChatBroker } from '../src/web/chats.mjs';
 import { fakeGoose, PNG, JPEG } from './fixtures/fake-goose-acp.mjs';
 import { createRunDir, writeJsonAtomic } from '../src/store/runs.mjs';
+import { typicalMs } from '../src/web/pages.mjs';
 
 const ORIGIN = 'https://chores.example';
 const RUN_ID = '20261005T061300Z-ab12';
@@ -37,7 +38,7 @@ function fakeK8s({ running = false, fail = false, schedule = '13 8 * * 1', creat
 }
 
 /** Starts the UI against temp dirs; `body` gets a request helper. */
-async function withUi(body, { k8s = fakeK8s(), now = '2026-10-11T12:00:00Z', moreRuns = [], fixtureRun = true, stateDir = true, chats = null, webPush = null, verify = async t => { if (t !== 'good') throw new Error('no'); return { email: 'owner@example.com' }; }, proxy } = {}) {
+async function withUi(body, { k8s = fakeK8s(), now = '2026-10-11T12:00:00Z', moreRuns = [], fixtureRun = true, stateDir = true, chats = null, webPush = null, gateways = null, verify = async t => { if (t !== 'good') throw new Error('no'); return { email: 'owner@example.com' }; }, proxy } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aemtli-ui-'));
   const recipesDir = join(root, 'recipes');
   const dataDir = join(root, 'data');
@@ -52,7 +53,7 @@ async function withUi(body, { k8s = fakeK8s(), now = '2026-10-11T12:00:00Z', mor
     writeJsonAtomic(join(createRunDir(dataDir, 'hello', id), 'run.json'), { recipe: 'hello', id, status: 'succeeded', trigger, startedAt, durationMs: 1000 });
   }
   const lines = [];
-  const server = await startServer({ k8s, dataDir, recipesDir, verify, proxy, allowedOrigin: ORIGIN, version: '0.0.0-test', timeZone: 'Europe/Zurich', stateDir: stateDir ? join(root, 'state') : null, chats, webPush, log: l => lines.push(l), now: () => new Date(now) }, { port: 0, host: '127.0.0.1' });
+  const server = await startServer({ k8s, dataDir, recipesDir, verify, proxy, allowedOrigin: ORIGIN, version: '0.0.0-test', timeZone: 'Europe/Zurich', stateDir: stateDir ? join(root, 'state') : null, chats, webPush, gateways, log: l => lines.push(l), now: () => new Date(now) }, { port: 0, host: '127.0.0.1' });
   const port = server.address().port;
   /** One request; `token` null means no Access header, `raw` keeps the body as bytes. */
   const call = (path, { method = 'GET', token = 'good', headers = {}, raw = false, body: sent } = {}) => new Promise((resolve, reject) => {
@@ -674,7 +675,7 @@ test('notifications on this device: the Connections page offers them, and the AP
 test('the pages that show runs refresh themselves: app.js starts refresh.js with the page as it was served', () =>
   withUi(async ({ call }) => {
     const app = (await call('/static/app.js')).body;
-    assert.match(app, /import \{ autoRefresh \} from '\.\/refresh\.js';/);
+    assert.match(app, /import \{ autoRefresh, expectNews \} from '\.\/refresh\.js';/);
     assert.ok(app.indexOf("const served = document.querySelector('main')?.innerHTML") < app.indexOf('addCopyButtons(document'), 'read before the copy buttons change it');
     const refresh = await call('/static/refresh.js');
     assert.equal(refresh.status, 200);
@@ -682,5 +683,84 @@ test('the pages that show runs refresh themselves: app.js starts refresh.js with
     assert.equal(refresh.headers['cache-control'], 'no-cache', 'an imported script is asked for again each time');
     for (const page of ['/', '/recipes/hello', `/recipes/hello/runs/${RUN_ID}`]) {
       assert.match((await call(page)).body, /src="\/static\/app\.js\?v=0\.0\.0-test"/, page);
+    }
+  }));
+
+test('how long a chore usually takes: the median of the runs that got through', () => {
+  const run = (status, durationMs) => ({ status, durationMs });
+  assert.equal(typicalMs([]), null, 'nothing to go by');
+  assert.equal(typicalMs([run('succeeded', 1000)]), null, 'one run is no habit');
+  assert.equal(typicalMs([run('succeeded', 1000), run('degraded', 3000)]), 2000, 'an even count takes the middle two');
+  assert.equal(typicalMs([run('succeeded', 1000), run('succeeded', 9000), run('succeeded', 2000)]), 2000, 'an odd count the middle one');
+  assert.equal(typicalMs([run('failed', 10), run('running'), run('cancelled', 5), run('succeeded', 4000), run('succeeded', 6000)]), 5000, 'failed, stopped and running runs say nothing about the wait');
+  const many = [...Array(10).fill(run('succeeded', 1000)), ...Array(5).fill(run('succeeded', 99_000))];
+  assert.equal(typicalMs(many), 1000, 'only the last ten count');
+});
+
+/** A run that is still going, written where the server reads runs. */
+function runningRun(root, id = '20261011T115800Z-cd34') {
+  const dir = createRunDir(join(root, 'data'), 'hello', id);
+  writeJsonAtomic(join(dir, 'run.json'), { recipe: 'hello', id, status: 'running', trigger: 'manual', startedAt: '2026-10-11T11:58:00Z' });
+  writeFileSync(join(dir, 'run.log'), 'reading the letters\n');
+  return id;
+}
+
+test('a chore that runs shows how long so far and how long it usually takes', () =>
+  withUi(async ({ call, root }) => {
+    // The Job is there before the run has written its record: starting.
+    assert.match((await call('/')).body, /<span class="next"><span class="starting">starting<\/span><\/span>/);
+    const id = runningRun(root);
+    const { body } = await call('/');
+    assert.match(body, /<span class="next"><span class="elapsed" data-since="2026-10-11T11:58:00Z" data-typical="1000">running<\/span><\/span>/,
+      'the browser counts up from the start, against the usual 1 s of the runs that got through');
+    const recipe = (await call('/recipes/hello')).body;
+    assert.match(recipe, /<dt>Now<\/dt><dd class="now"><span class="elapsed" data-since="2026-10-11T11:58:00Z" data-typical="1000">running<\/span><\/dd>/);
+    assert.match(recipe, /<dt>Usually takes<\/dt><dd>1s<\/dd>/);
+    assert.match(recipe, /<span class="took"><span class="elapsed" data-since="2026-10-11T11:58:00Z" data-typical="1000"><\/span><\/span>/, 'the run in the list counts up too');
+    const run = (await call(`/recipes/hello/runs/${id}`)).body;
+    assert.match(run, /<dt>So far<\/dt><dd><span class="elapsed" data-since="2026-10-11T11:58:00Z" data-typical="1000"><\/span><\/dd>/);
+    assert.match(run, new RegExp(`<details class="log" open data-follow="/recipes/hello/runs/${id}/log"><summary>`), 'its log is open and follows the run');
+    assert.match(run, /The answer comes when the run is done/);
+  }, { k8s: fakeK8s({ running: true }), moreRuns: [{ startedAt: '2026-10-06T06:13:00Z' }, { startedAt: '2026-10-07T06:13:00Z' }] }));
+
+test('a finished run neither counts up nor follows its log', () =>
+  withUi(async ({ call }) => {
+    const run = (await call(`/recipes/hello/runs/${RUN_ID}`)).body;
+    assert.doesNotMatch(run, /data-since|data-follow/);
+    assert.match(run, /<dt>Took<\/dt><dd>4s<\/dd>/);
+    assert.match(run, /<details class="log"><summary>/);
+    assert.doesNotMatch((await call('/recipes/hello')).body, /<dt>(Now|Usually takes)<\/dt>/, 'one run is no habit, and nothing runs');
+  }));
+
+test('a run\'s log can be followed while it goes on', () =>
+  withUi(async ({ call, root }) => {
+    const id = runningRun(root);
+    const going = await call(`/recipes/hello/runs/${id}/log`);
+    assert.equal(going.status, 200);
+    assert.deepEqual(JSON.parse(going.body), { done: false, log: 'reading the letters\n' });
+    assert.deepEqual(JSON.parse((await call(`/recipes/hello/runs/${RUN_ID}/log`)).body), { done: true, log: 'log line\n' }, 'a finished run says so');
+    assert.equal((await call('/recipes/hello/runs/20261011T000000Z-ee00/log')).status, 404);
+    assert.equal((await call('/recipes/..%2Fx/runs/x/log')).status, 404, 'names are checked');
+    assert.equal((await call(`/recipes/hello/runs/${id}/log`, { token: null })).status, 403, 'and it is behind Access like the page');
+  }));
+
+test('the number of held calls for the menu and the app icon', async () => {
+  await withUi(async ({ call }) => {
+    assert.deepEqual(JSON.parse((await call('/api/approvals/count')).body), { pending: 0 }, 'no gateways, nothing waits');
+  });
+  const gateways = { configured: true, list: [], pending: async () => ({ items: [{ id: 'a' }, { id: 'b' }], unreachable: [] }) };
+  await withUi(async ({ call }) => {
+    assert.deepEqual(JSON.parse((await call('/api/approvals/count')).body), { pending: 2 });
+    const page = (await call('/chat')).body;
+    assert.match(page, /<a href="\/approvals">Approvals <span class="badge" id="pending-count" hidden><\/span><\/a>/, 'every page has the place for it');
+  }, { gateways });
+});
+
+test('the scripts that count up and show the number are served', () =>
+  withUi(async ({ call }) => {
+    for (const file of ['elapsed.js', 'badge.js']) {
+      const res = await call(`/static/${file}`);
+      assert.equal(res.status, 200, file);
+      assert.match(res.headers['content-type'], /text\/javascript/);
     }
   }));

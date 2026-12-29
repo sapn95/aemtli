@@ -14,8 +14,11 @@
 
 import { addCopyButtons } from './copy.js';
 import { registerServiceWorker } from './install.js';
+import { span } from './elapsed.js';
+import { showPending } from './badge.js';
 
 registerServiceWorker();
+showPending();
 
 const list = document.getElementById('chats');
 const log = document.getElementById('log');
@@ -25,6 +28,7 @@ const send = document.getElementById('send');
 const cancel = document.getElementById('cancel');
 const mode = document.getElementById('mode');
 const state = document.getElementById('state');
+const working = document.getElementById('working');
 const fresh = document.getElementById('new');
 const showArchived = document.getElementById('show-archived');
 const archiveButton = document.getElementById('archive');
@@ -276,10 +280,56 @@ function renderQuestion(question) {
   box.append(row);
 }
 
+// When the turn that runs now began, if this page saw it begin; a page
+// opened in the middle of one does not know, and shows no time.
+let workingSince = null;
+let ticking = null;
+
+/** The tool goose is busy with: the last one that has not finished. */
+function busyWith() {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i];
+    if (e.type === 'tool') return ['completed', 'failed'].includes(e.status) ? '' : e.title;
+    if (e.type === 'agent') return '';
+  }
+  return '';
+}
+
+/**
+ * The line above the conversation while goose works: a pulse, the tool it is
+ * in, and how long so far, so a long turn reads as work and not as a hang.
+ * A line of its own, so a message in the state line (an error, a reconnect)
+ * is not written over a second later. Not read out: it changes every second,
+ * and the state line already says that goose works.
+ */
+function drawWorking() {
+  const parts = ['working'];
+  const tool = busyWith();
+  if (tool) parts.push(tool);
+  if (workingSince) parts.push(span(Date.now() - workingSince));
+  working.textContent = parts.join(' · ');
+}
+
+function stopWorking() {
+  clearInterval(ticking);
+  ticking = null;
+  working.hidden = true;
+}
+
 function showStatus(next, question) {
-  if (next === 'running' && status !== 'running') turns += 1;
+  if (next === 'running' && status !== 'running') {
+    turns += 1;
+    workingSince = Date.now();
+  }
+  if (next !== 'running') workingSince = null;
   status = next;
   state.textContent = STATE_WORDS[status] ?? status;
+  stopWorking();
+  if (status === 'running') {
+    working.hidden = false;
+    drawWorking();
+    ticking = setInterval(drawWorking, 1000);
+  }
   send.disabled = status !== 'idle';
   cancel.disabled = status === 'idle';
   renderQuestion(question);
@@ -307,6 +357,9 @@ function open(id) {
   current = id;
   events = [];
   turns += 1;
+  // The working line belongs to the conversation that was open.
+  stopWorking();
+  workingSince = null;
   log.replaceChildren();
   mode.disabled = !id;
   showActions();

@@ -39,6 +39,37 @@ export function duration(ms) {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
+/** How much of the end of goose's log a run page shows, and follows. */
+export const LOG_CHARS = 20_000;
+
+/**
+ * How long a chore usually takes: the median of its last ten finished runs
+ * that got through, or null with fewer than two of them. A failed run often
+ * stops early and would make the wait look shorter than it is.
+ */
+export function typicalMs(runs) {
+  const took = runs
+    .filter(r => ['succeeded', 'degraded'].includes(r.status) && typeof r.durationMs === 'number' && r.durationMs > 0)
+    .slice(0, 10)
+    .map(r => r.durationMs)
+    .sort((a, b) => a - b);
+  if (took.length < 2) return null;
+  const mid = Math.floor(took.length / 2);
+  return took.length % 2 ? took[mid] : Math.round((took[mid - 1] + took[mid]) / 2);
+}
+
+/**
+ * Something that is going on now, for elapsed.js to count up: how long it has
+ * run, and how long it usually takes. Without the script it says "running".
+ */
+function elapsed(startedAt, typical, text = 'running') {
+  const usually = typeof typical === 'number' ? ` data-typical="${esc(typical)}"` : '';
+  return `<span class="elapsed" data-since="${esc(startedAt)}"${usually}>${esc(text)}</span>`;
+}
+
+// A Job that is there before its run has written its record.
+const STARTING = '<span class="starting">starting</span>';
+
 const STATUS_WORDS = { succeeded: 'Done', degraded: 'Done with errors', failed: 'Failed', cancelled: 'Stopped', running: 'Running' };
 
 /** A run's status as a word with its colour. */
@@ -72,7 +103,7 @@ export function layout({ title, user, version, body, script, active }) {
 <body>
 <header class="top">
   <a class="wordmark" href="/">ämtli</a>
-  <nav>${nav('/', 'Chores', 'chores')}${nav('/approvals', 'Approvals', 'approvals')}${nav('/chat', 'Chat', 'chat')}${nav('/connections', 'Connections', 'connections')}</nav>
+  <nav>${nav('/', 'Chores', 'chores')}${nav('/approvals', 'Approvals <span class="badge" id="pending-count" hidden></span>', 'approvals')}${nav('/chat', 'Chat', 'chat')}${nav('/connections', 'Connections', 'connections')}</nav>
   <span class="who">${esc(user ?? '')}</span>
 </header>
 <main>
@@ -203,9 +234,11 @@ function chore(it, now, timeZone) {
   const schedule = it.suspended
     ? `Paused. Normally ${it.scheduleText.replace(/^(Every|On|Weekdays|Weekends)\b/, w => w.toLowerCase())}`
     : it.scheduleText;
-  const next = it.running
-    ? 'running now'
-    : it.suspended || !it.nextRun ? 'only by hand' : soon(it.nextRun, now, timeZone);
+  // A run that is on its way counts up in the browser (elapsed.js); a Job
+  // whose run has not written its record yet is still starting.
+  let next;
+  if (it.running) next = it.lastRun?.status === 'running' ? elapsed(it.lastRun.startedAt, it.typicalMs) : STARTING;
+  else next = esc(it.suspended || !it.nextRun ? 'only by hand' : soon(it.nextRun, now, timeZone));
   const last = it.lastRun
     ? `<a href="/recipes/${esc(it.name)}/runs/${esc(it.lastRun.id)}">${status(it.lastRun.status)} ${esc(when(it.lastRun.startedAt, timeZone))}</a>`
     : status(null);
@@ -219,7 +252,7 @@ function chore(it, now, timeZone) {
   </div>
   <ol class="strip">${strip}</ol>
   <div class="meta">
-    <span class="next">${esc(next)}</span>
+    <span class="next">${next}</span>
     <span class="last">${last}</span>
   </div>
   <div class="act"><button class="run quiet-button" data-recipe="${esc(it.name)}"${it.running ? ' disabled' : ''}>Run now</button></div>
@@ -295,7 +328,6 @@ function unreachableNote(unreachable) {
   return unreachable.map(u => `<p class="down">Could not ask ${esc(u.title)}: ${esc(u.error)}.</p>`).join('');
 }
 
-/** Calls the gateways hold for the owner, each with Approve and Reject. */
 /**
  * The box for a word to goose beside a decision: what he types goes into a
  * conversation once the call is decided, so a wrong call can be corrected in
@@ -307,6 +339,7 @@ const sayBox = (chat, gateway, id) => (chat ? `<div class="say">
   <label class="say-where">in <select class="say-chat" aria-label="Conversation"><option value="">the newest conversation</option></select></label>
 </div>` : '');
 
+/** Calls the gateways hold for the owner, each with Approve and Reject. */
 export function needsYou({ items, unreachable }, timeZone, chat = false) {
   if (!items.length && !unreachable.length) return '';
   const cards = items.map(r => `<li class="request">
@@ -389,13 +422,17 @@ ${plan(items, week, now, timeZone)}`;
 
 /** One chore: what it does, when, and its runs. */
 export function recipePage(item, runs, timeZone) {
-  const rows = runs.map(r => `<li><a href="/recipes/${esc(item.name)}/runs/${esc(r.id)}"><span class="at">${esc(when(r.startedAt, timeZone))}</span>${status(r.status)}<span class="trigger">${esc(r.trigger === 'manual' ? 'By hand' : 'On schedule')}</span><span class="took">${esc(duration(r.durationMs))}</span></a></li>`).join('\n');
+  const took = r => (r.status === 'running' ? elapsed(r.startedAt, item.typicalMs, '') : esc(duration(r.durationMs)));
+  const rows = runs.map(r => `<li><a href="/recipes/${esc(item.name)}/runs/${esc(r.id)}"><span class="at">${esc(when(r.startedAt, timeZone))}</span>${status(r.status)}<span class="trigger">${esc(r.trigger === 'manual' ? 'By hand' : 'On schedule')}</span><span class="took">${took(r)}</span></a></li>`).join('\n');
+  const now = runs[0]?.status === 'running' ? elapsed(runs[0].startedAt, item.typicalMs) : item.running ? STARTING : '';
   return `<article class="recipe">
 <h1>${esc(item.title)}</h1>
 <p class="lede">${esc(item.description)}</p>
 <dl class="facts">
   <div><dt>When</dt><dd title="${esc(item.schedule)}">${esc(item.suspended ? 'Paused, runs only by hand' : item.scheduleText)}</dd></div>
+  ${now ? `<div><dt>Now</dt><dd class="now">${now}</dd></div>` : ''}
   <div><dt>Next</dt><dd>${esc(item.suspended || !item.nextRun ? 'Not scheduled' : when(item.nextRun, timeZone))}</dd></div>
+  ${item.typicalMs ? `<div><dt>Usually takes</dt><dd>${esc(duration(item.typicalMs))}</dd></div>` : ''}
 </dl>
 <p class="run-row"><button class="run" data-recipe="${esc(item.name)}"${item.running ? ' disabled' : ''}>Run now</button>${RELOAD}</p>
 <p id="notice" class="notice" role="status"></p>
@@ -404,7 +441,6 @@ ${runs.length ? `<ul class="runs">${rows}</ul>` : '<p class="quiet">It has not r
 </article>`;
 }
 
-/** One run: its answer (rendered Markdown), its numbers, and its log. */
 /** "12 KB", "1.4 MB": a file's size as a person reads it. */
 const size = bytes => (bytes < 1024 ? `${bytes} bytes` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
 
@@ -427,23 +463,30 @@ const askBox = (run, chat) => (chat ? `<section class="ask-run">
 <p id="ask-outcome" class="notice" role="status"></p>
 </section>` : '');
 
-export function runPage(run, title, resultHtml, log, timeZone, chat = false) {
+/**
+ * One run: its answer (rendered Markdown), its numbers, and its log. A run
+ * that is still going counts up how long it has taken so far, and its log is
+ * open and follows what the run writes (app.js asks for it every few seconds).
+ */
+export function runPage(run, title, resultHtml, log, timeZone, chat = false, typical = null) {
+  const going = run.status === 'running';
+  const logUrl = `/recipes/${esc(run.recipe)}/runs/${esc(run.id)}/log`;
   return `<article class="run-page">
 <p class="crumb"><a href="/recipes/${esc(run.recipe)}">${esc(title)}</a></p>
 <h1>${esc(when(run.startedAt, timeZone))}</h1>
 <dl class="facts">
   <div><dt>Result</dt><dd>${status(run.status)}</dd></div>
   <div><dt>Started</dt><dd>${esc(run.trigger === 'manual' ? 'By hand' : 'On schedule')}</dd></div>
-  <div><dt>Took</dt><dd>${esc(duration(run.durationMs))}</dd></div>
+  <div><dt>${going ? 'So far' : 'Took'}</dt><dd>${going ? elapsed(run.startedAt, typical, '') : esc(duration(run.durationMs))}</dd></div>
   <div><dt>Model</dt><dd>${esc(run.model ?? '')}</dd></div>
   <div><dt>Tokens</dt><dd>${esc((run.tokens?.total ?? 0).toLocaleString('en-GB'))}</dd></div>
 </dl>
 ${run.error ? `<div class="error" role="alert"><h2>What went wrong</h2><p>${esc(run.error)}</p></div>` : ''}
 ${run.problems?.length ? `<div class="error" role="alert"><h2>What it could not do</h2><ul>${run.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
-<section class="result md">${resultHtml || '<p class="quiet">The run left no answer.</p>'}</section>
+<section class="result md">${resultHtml || `<p class="quiet">${going ? 'The answer comes when the run is done. The log below shows what it does meanwhile.' : 'The run left no answer.'}</p>`}</section>
 ${run.files?.length ? `<section class="files"><h2>Files</h2><ul>${run.files.map(f => `<li><a href="/recipes/${esc(run.recipe)}/runs/${esc(run.id)}/files/${encodeURIComponent(f.name)}" download>${esc(f.name)}</a> <span class="quiet">${esc(size(f.bytes))}</span></li>`).join('')}</ul></section>` : ''}
 ${askBox(run, chat)}
-<details class="log"><summary>goose's log</summary><pre>${esc(log.slice(-20_000)) || 'Empty.'}</pre></details>
+<details class="log"${going ? ` open data-follow="${logUrl}"` : ''}><summary>goose's log</summary><pre>${esc(log.slice(-LOG_CHARS)) || (going ? 'Nothing yet.' : 'Empty.')}</pre></details>
 </article>`;
 }
 
@@ -483,6 +526,7 @@ export function chatPage(on = true) {
     <button type="button" id="delete" class="quiet-button danger" disabled>Delete</button>
   </div>
   <p id="state" class="state" role="status">Pick a conversation or start one.</p>
+  <p id="working" class="working" aria-hidden="true" hidden></p>
   <div id="log" class="chat" aria-live="polite"></div>
   <div id="attached" class="attached" aria-label="Images to send" hidden></div>
   <form id="form" class="composer">
