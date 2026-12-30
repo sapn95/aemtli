@@ -1,5 +1,6 @@
 # Exactly what the UI calls: list the recipe CronJobs, list their Jobs, read
-# one CronJob and create a Job from it ("Run now"). Nothing else, nowhere else.
+# one CronJob and create a Job from it ("Run now", and the run that makes up
+# for a missed one). Nothing else, nowhere else.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

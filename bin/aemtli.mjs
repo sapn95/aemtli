@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 import { runRecipe } from '../src/run/runner.mjs';
 import { runJob } from '../src/run/job.mjs';
 import { startServer } from '../src/web/server.mjs';
-import { createK8s } from '../src/web/k8s.mjs';
+import { createK8s, CATCH_UP } from '../src/web/k8s.mjs';
+import { createCatchUp } from '../src/web/catch-up.mjs';
 import { createAccessVerifier } from '../src/web/auth.mjs';
 import { createChatBroker } from '../src/web/chats.mjs';
 import { renderMarkdown } from '../src/web/markdown.mjs';
@@ -264,9 +265,11 @@ async function web() {
     });
     log(`notify port on ${notifyServer.address().port}`);
   }
+  const k8s = createK8s(env.K8S_BASE_URL ? { baseUrl: env.K8S_BASE_URL, namespace: env.K8S_NAMESPACE, token: env.K8S_TOKEN } : undefined);
+  const dataDir = env.DATA_DIR ?? '/data';
   const server = await startServer({
-    k8s: createK8s(env.K8S_BASE_URL ? { baseUrl: env.K8S_BASE_URL, namespace: env.K8S_NAMESPACE, token: env.K8S_TOKEN } : undefined),
-    dataDir: env.DATA_DIR ?? '/data',
+    k8s,
+    dataDir,
     recipesDir: env.RECIPES_DIR ?? '/recipes',
     stateDir: env.STATE_DIR || null,
     timeZone,
@@ -280,12 +283,14 @@ async function web() {
   }, { port: Number(env.PORT ?? 8080), host: env.HOST ?? '0.0.0.0' });
   const address = server.address();
   log(`ämtli ${version} on ${address.address}:${address.port}, auth ${authMode}, chat ${chats ? 'on' : 'off'}, web push ${webPush ? `on (${webPush.count()} devices)` : 'off'}, ntfy ${env.NTFY_URL ? 'on' : 'off'}`);
+  const catchUp = createCatchUp({ k8s, dataDir, log });
+  catchUp.start();
   // A page's event stream never ends by itself, so it is not waited for: the
   // page connects to the next pod. A push a job is handing in is.
   stopOnSignal({
     servers: [{ server, counts: req => !wantsStream(req) }, ...(notifyServer ? [notifyServer] : [])],
     graceMs: grace(),
-    close: () => chats?.close(),
+    close: () => { catchUp.stop(); chats?.close(); },
     log,
   });
 }
@@ -324,7 +329,7 @@ async function job(args) {
     name: positionals[0],
     recipesDir: env.RECIPES_DIR ?? '/recipes',
     dataDir: env.DATA_DIR ?? '/data',
-    trigger: env.AEMTLI_TRIGGER === 'schedule' ? 'schedule' : 'manual',
+    trigger: ['schedule', CATCH_UP].includes(env.AEMTLI_TRIGGER) ? env.AEMTLI_TRIGGER : 'manual',
     keep: keepRuns(),
     params,
     gateways,

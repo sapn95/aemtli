@@ -146,6 +146,13 @@ test('a slot that passed without a run is marked, one still ahead is due', async
   await withUi(async ({ call }) => {
     assert.equal(count((await call('/')).body, 'missed'), 2, 'Fri 08:15 and Sat 08:00');
   }, { k8s: fakeK8s({ schedule: '0,15 8 * * *' }), now: '2026-10-10T12:00:00Z', fixtureRun: false, moreRuns: [{ startedAt: '2026-10-09T06:00:00Z' }, { startedAt: '2026-10-10T06:20:00Z' }] });
+  // A run that made up for a missed one keeps its slot hours later, and only
+  // the last slot before it.
+  await withUi(async ({ call }) => {
+    const { body } = await call('/');
+    assert.match(body, /title="Sat 10 Oct: done at 13:00, did not run at 08:00"/);
+    assert.match((await call('/recipes/hello')).body, /<span class="trigger">Caught up<\/span>/);
+  }, { k8s: fakeK8s({ schedule: '0 8,12 * * *' }), now: '2026-10-10T12:00:00Z', fixtureRun: false, moreRuns: [{ startedAt: '2026-10-09T10:00:00Z' }, { startedAt: '2026-10-10T11:00:00Z', trigger: 'catch-up' }] });
   // Every minute: the chart shows the runs, not 1440 boxes a day.
   await withUi(async ({ call }) => {
     const { body } = await call('/');

@@ -61,6 +61,19 @@ test('runNow creates a Job from the template, owned by the CronJob, marked manua
   } finally { await api.close(); }
 });
 
+test('catchUp names the Job after the slot and the try, and marks it', async () => {
+  const api = await fakeApi();
+  try {
+    await api.k8s.catchUp('hello', new Date('2026-10-12T06:13:00Z'), 2);
+    const { metadata, spec } = api.seen.find(s => s.method === 'POST').body;
+    assert.equal(metadata.name, `hello-late-${Date.parse('2026-10-12T06:13:00Z') / 60_000}-2`);
+    assert.equal(metadata.generateName, undefined);
+    assert.equal(metadata.labels[LABEL_TRIGGER], 'catch-up');
+    assert.equal(spec.template.metadata.labels[LABEL_TRIGGER], 'catch-up', 'the run records it off its pod');
+    assert.equal(metadata.ownerReferences[0].uid, 'uid-1');
+  } finally { await api.close(); }
+});
+
 test('an API error carries its status and message', async () => {
   const api = await fakeApi();
   try {

@@ -10,7 +10,7 @@ import { nextRun, describeCron, runsBetween, weekOf } from './cron.mjs';
 import { renderMarkdown } from './markdown.mjs';
 import { jobMeta } from '../run/meta.mjs';
 import { APPROVAL_ID } from '../gateway/approvals.mjs';
-import { LABEL_RECIPE, jobRunning } from './k8s.mjs';
+import { LABEL_RECIPE, CATCH_UP, jobRunning } from './k8s.mjs';
 import { listRuns, readRun, readRunFile, readRunAttachment, writeJsonAtomic, RECIPE_NAME, RUN_ID } from '../store/runs.mjs';
 import { layout, dashboard, recipePage, runPage, chatPage, approvalsPage, connectionsPage, offlinePage, manifest, typicalMs, LOG_CHARS } from './pages.mjs';
 import { iconPng } from './icon.mjs';
@@ -162,7 +162,8 @@ export function createApp(deps) {
    * still due, and the slots that passed without a run. A scheduled run
    * keeps a slot if it started from a minute before it until GRACE_MS after
    * it, or until the next slot if that comes sooner, so one run never keeps
-   * two slots. Only slots after the CronJob was created and after the oldest
+   * two slots. A run that makes up for a missed one keeps the last slot
+   * before it, however late it is (catch-up.mjs). Only slots after the CronJob was created and after the oldest
    * run still on disk are judged, so a new chore or pruned runs never read
    * as missed. That is the oldest run of any trigger: pruning keeps the
    * newest runs, whatever started them. A day with SLOT_CAP slots or more
@@ -172,6 +173,7 @@ export function createApp(deps) {
     const at = now().getTime();
     const schedule = cron.spec.schedule;
     const started = runs.filter(r => r.trigger !== 'manual').map(r => Date.parse(r.startedAt));
+    const late = runs.filter(r => r.trigger === CATCH_UP).map(r => Date.parse(r.startedAt));
     const created = Date.parse(cron.metadata.creationTimestamp ?? '') || 0;
     const oldest = runs.length ? Date.parse(runs.at(-1).startedAt) || 0 : 0;
     const judgeFrom = Math.max(created, oldest);
@@ -190,6 +192,7 @@ export function createApp(deps) {
         const following = slots[i + 1] ?? safeNext(schedule, slot, timeZone);
         const until = Math.min(t + GRACE_MS, following ? following.getTime() : Infinity);
         if (started.some(s => s >= t - 60_000 && s < until)) return;
+        if (late.some(s => s >= t && s < (following?.getTime() ?? Infinity))) return;
         if (at < until) cell.planned.push(slot);
         else if (t >= judgeFrom) cell.missed.push(slot);
       });

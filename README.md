@@ -933,6 +933,35 @@ only `FIXES_REPO`, with Contents and Pull requests to write, Checks and
 Commit statuses to read, and nothing else. A token in a file should be a
 fine-grained one with the same permissions and no Workflows permission.
 
+## A chore that missed its slot
+
+A Job whose pod finds no node waits until its `activeDeadlineSeconds` run out
+and has then done nothing. The web pod looks every five minutes for a chore
+whose last slot passed that way, or for which no Job was made in time, and
+starts it again as soon as it can:
+
+- on the same day only, in the CronJob's time zone. A slot of an earlier day
+  stays missed, and the dashboard shows it as an empty box;
+- once: a run since the slot, also one started by hand, settles it. A Job
+  that again found no node is followed by another until midnight, since the
+  chore still has not run;
+- one run for the last slot, not one for each slot missed before it;
+- one chore at a time, so a cluster that has just come back does not get all
+  of them together.
+
+A run that began and failed is not repeated: it may have done part of its
+work, and its page says why it failed. Nor is a chore whose next slot is at
+most half an hour away, one without `activeDeadlineSeconds`, or one so late
+that this deadline could pass midnight. The page of the run says "Caught up".
+
+A chore that should never run late says so on its CronJob:
+
+```yaml
+metadata:
+  annotations:
+    aemtli.sapn.ch/catch-up: "false"
+```
+
 ## A chore whose pod is lost
 
 A Job can give a chore a second pod. It should when the cluster took the
@@ -1112,8 +1141,8 @@ for `ctx.notify` either `NOTIFY_URL` (the web pod's notify port, e.g.
 `PUBLIC_ORIGIN` for the link a push carries and
 `KANBAN_PUBLIC_URL` for the one a card carries.
 
-`aemtli run`: `RECIPES_DIR`, `DATA_DIR`, `AEMTLI_TRIGGER` (`schedule` or
-`manual`), `AEMTLI_MAX_TURNS` (goose's own default is 1000), `AEMTLI_KEEP_RUNS`
+`aemtli run`: `RECIPES_DIR`, `DATA_DIR`, `AEMTLI_TRIGGER` (`schedule`,
+`manual` or `catch-up`), `AEMTLI_MAX_TURNS` (goose's own default is 1000), `AEMTLI_KEEP_RUNS`
 (50), and goose's own variables (`GOOSE_PROVIDER`, `GOOSE_MODEL`, and for the
 proxy `ANTHROPIC_HOST` plus a placeholder `ANTHROPIC_API_KEY`).
 

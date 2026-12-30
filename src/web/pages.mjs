@@ -420,10 +420,13 @@ export function dashboard({ items, week, timeZone, now = new Date(), needs = { i
 ${plan(items, week, now, timeZone)}`;
 }
 
+/** What started a run, in words. */
+const startedBy = trigger => ({ manual: 'By hand', 'catch-up': 'Caught up' })[trigger] ?? 'On schedule';
+
 /** One chore: what it does, when, and its runs. */
 export function recipePage(item, runs, timeZone) {
   const took = r => (r.status === 'running' ? elapsed(r.startedAt, item.typicalMs, '') : esc(duration(r.durationMs)));
-  const rows = runs.map(r => `<li><a href="/recipes/${esc(item.name)}/runs/${esc(r.id)}"><span class="at">${esc(when(r.startedAt, timeZone))}</span>${status(r.status)}<span class="trigger">${esc(r.trigger === 'manual' ? 'By hand' : 'On schedule')}</span><span class="took">${took(r)}</span></a></li>`).join('\n');
+  const rows = runs.map(r => `<li><a href="/recipes/${esc(item.name)}/runs/${esc(r.id)}"><span class="at">${esc(when(r.startedAt, timeZone))}</span>${status(r.status)}<span class="trigger">${esc(startedBy(r.trigger))}</span><span class="took">${took(r)}</span></a></li>`).join('\n');
   const now = runs[0]?.status === 'running' ? elapsed(runs[0].startedAt, item.typicalMs) : item.running ? STARTING : '';
   return `<article class="recipe">
 <h1>${esc(item.title)}</h1>
@@ -476,7 +479,7 @@ export function runPage(run, title, resultHtml, log, timeZone, chat = false, typ
 <h1>${esc(when(run.startedAt, timeZone))}</h1>
 <dl class="facts">
   <div><dt>Result</dt><dd>${status(run.status)}</dd></div>
-  <div><dt>Started</dt><dd>${esc(run.trigger === 'manual' ? 'By hand' : 'On schedule')}</dd></div>
+  <div><dt>Started</dt><dd>${esc(startedBy(run.trigger))}</dd></div>
   <div><dt>${going ? 'So far' : 'Took'}</dt><dd>${going ? elapsed(run.startedAt, typical, '') : esc(duration(run.durationMs))}</dd></div>
   <div><dt>Model</dt><dd>${esc(run.model ?? '')}</dd></div>
   <div><dt>Tokens</dt><dd>${esc((run.tokens?.total ?? 0).toLocaleString('en-GB'))}</dd></div>
