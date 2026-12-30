@@ -81,6 +81,9 @@ spec:
               path: /healthz
               port: http
             periodSeconds: 30
+            # The default is one second. A node short of memory answers later
+            # than that for a minute or two, and a restart only adds to it.
+            timeoutSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
