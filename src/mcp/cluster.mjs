@@ -629,7 +629,7 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
     const degradedSince = Date.parse(vol.status?.lastDegradedAt ?? '');
     const rebuilding = robustness === 'degraded' && now - degradedSince <= DEGRADED_GRACE_MS;
     if (state === 'faulted' || (state === 'attached' && robustness !== 'healthy' && !rebuilding)) {
-      add({ key: `longhorn/volume/${id}`, kind: 'Volume', namespace: vol.metadata.namespace, name: id, summary: `Longhorn volume ${label}: ${state === 'faulted' ? 'faulted' : robustness ?? 'unknown'}` });
+      add({ key: `longhorn/volume/${id}`, kind: 'Volume', namespace: vol.metadata.namespace, name: id, summary: `Longhorn volume ${label}: ${state === 'faulted' ? 'faulted' : robustness ?? 'unknown'}`, ...(robustness === 'degraded' && Number.isFinite(degradedSince) ? { since: new Date(degradedSince).toISOString() } : {}) });
     }
     if (state !== 'attached') continue;
     const last = newestBackup.get(id);
@@ -832,10 +832,10 @@ export function createCluster({
       const churn = findChurn({ pods, replicaSets }, seen, at);
       const found = [
         ...underChurn(findProblems({ apps, deployments, replicaSets, pods, cronJobs, jobs, nodes, externalSecrets, volumes, backups, probes: looked }, at), churn),
-        ...findStuckDrivers({ nodes, pods }, at),
+        ...findStuckDrivers({ nodes, pods, longhornNamespace }, at),
         ...churn.problems,
       ];
-      const { problems, settle } = planNodes({ problems: underLostNode(found, { nodes, pods }), nodes, volumes, daemonSet, mayClose }, at);
+      const { problems, settle } = planNodes({ problems: underLostNode(found, { nodes, pods }), nodes, pods, volumes, daemonSet, mayClose, longhornNamespace }, at);
       return {
         problems,
         // Handgrips of ours whose reason is gone, to be taken back.

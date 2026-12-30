@@ -6,11 +6,12 @@ import { createCluster } from '../src/mcp/cluster.mjs';
 const NOW = Date.parse('2026-12-30T06:00:00Z');
 const ago = minutes => new Date(NOW - minutes * 60_000).toISOString();
 const HOST = 'kubernetes.io/hostname';
-const node = (name, { up = true, cordoned, closed, taints } = {}) => ({
-  metadata: { name, resourceVersion: '7', annotations: closed ? { [CLOSED]: HOLDER } : {} },
+const node = (name, { up = true, cordoned, closed, marked, taints } = {}) => ({
+  metadata: { name, resourceVersion: '7', annotations: closed || marked ? { [CLOSED]: HOLDER } : {} },
   spec: { ...(cordoned || closed ? { unschedulable: true } : {}), ...(taints ? { taints } : {}) },
-  status: { conditions: [{ type: 'Ready', status: up ? 'True' : 'Unknown' }] },
+  status: { conditions: [{ type: 'Ready', status: up ? 'True' : 'Unknown', lastTransitionTime: ago(60) }] },
 });
+const LONGHORN = 'longhorn-system';
 const driver = (on, { ready = false, since = ago(20), waiting, going } = {}) => ({
   metadata: { name: `driver-${on}`, namespace: 'longhorn-system', labels: { app: 'longhorn-csi-plugin' }, ...(going ? { deletionTimestamp: ago(1) } : {}) },
   spec: { nodeName: on },
@@ -24,12 +25,13 @@ const lost = { key: 'node/b/Ready', kind: 'Node', name: 'b', summary: 'Node b is
 const stuck = { key: 'node/b/storage', kind: 'Node', name: 'b', summary: 'x' };
 
 test('a node whose Longhorn driver stays down cannot attach volumes; a short restart and a lost node are not that', () => {
-  const found = (pods, nodes = [node('b')]) => findStuckDrivers({ nodes, pods }, NOW).map(p => p.key);
+  const found = (pods, nodes = [node('b')]) => findStuckDrivers({ nodes, pods, longhornNamespace: LONGHORN }, NOW).map(p => p.key);
   assert.deepEqual(found([driver('b')]), ['node/b/storage']);
   assert.deepEqual(found([driver('b', { since: ago(2) })]), [], 'two minutes is a restart');
   assert.deepEqual(found([driver('b', { since: ago(2), waiting: 'CrashLoopBackOff' })]), ['node/b/storage'], 'a crash loop is not');
   assert.deepEqual(found([driver('b', { ready: true })]), []);
   assert.deepEqual(found([driver('b', { going: true })]), [], 'a pod on its way out says nothing');
+  assert.deepEqual(found([{ ...driver('b'), metadata: { ...driver('b').metadata, namespace: 'other' } }]), [], 'a pod elsewhere with that label is not it');
   assert.deepEqual(found([]), [], 'no Longhorn, no problem');
   assert.deepEqual(found([driver('b')], [node('b', { up: false })]), [], 'the lost node is reported as lost');
 });
@@ -64,14 +66,18 @@ test('a node that cannot attach volumes is closed only where that is allowed and
 });
 
 test('what we did is taken back when its reason is gone, and only what we did', () => {
-  const settle = more => planNodes({ problems: [], nodes: [node('a'), node('b')], mayClose: true, daemonSet: lock(HOLDER), ...more }, NOW).settle;
+  const well = [driver('b', { ready: true })];
+  const settle = more => planNodes({ problems: [], pods: well, longhornNamespace: LONGHORN, nodes: [node('a'), node('b')], mayClose: true, daemonSet: lock(HOLDER), ...more }, NOW).settle;
   assert.deepEqual(settle(), [{ action: 'release' }]);
   assert.deepEqual(settle({ daemonSet: lock('manual', { ttl: 0 }) }), [], 'a person\'s hold stays');
   assert.deepEqual(settle({ nodes: [node('a'), node('b', { up: false })] }), []);
-  assert.deepEqual(settle({ volumes: [{ status: { robustness: 'degraded' } }] }), [], 'the replicas are rebuilt first');
-  assert.deepEqual(settle({ volumes: [{ status: { robustness: 'healthy' } }, { status: { robustness: 'unknown' } }] }), [{ action: 'release' }], 'a detached volume does not count');
+  assert.deepEqual(settle({ volumes: [{ status: { state: 'attached', robustness: 'degraded' } }] }), [], 'the replicas are rebuilt first');
+  assert.deepEqual(settle({ volumes: [{ status: { state: 'attached', robustness: 'healthy' } }, { status: { state: 'detached', robustness: 'unknown' } }] }), [{ action: 'release' }], 'a detached volume does not count');
   assert.deepEqual(settle({ nodes: [node('a'), node('b', { closed: true })] }), [{ action: 'open', node: 'b' }, { action: 'release' }]);
-  assert.deepEqual(settle({ nodes: [node('a'), node('b', { closed: true })], problems: [stuck] }), [{ action: 'release' }], 'still stuck, still closed');
+  assert.deepEqual(settle({ volumes: [{ status: { state: 'attached', robustness: 'unknown' } }] }), [], 'an attached volume nobody can judge');
+  assert.deepEqual(settle({ volumes: [{ status: { state: 'faulted' } }] }), []);
+  for (const pods of [[], [driver('b')], [driver('b', { since: ago(1) })]]) assert.deepEqual(settle({ pods, nodes: [node('a'), node('b', { closed: true })] }), [{ action: 'release' }], 'closed until its driver is ready');
+  assert.deepEqual(settle({ pods: [], nodes: [node('a'), node('b', { marked: true })] })[0], { action: 'open', node: 'b' }, 'a node opened by hand loses the mark');
   assert.deepEqual(settle({ nodes: [node('a'), node('b', { cordoned: true })] }), [{ action: 'release' }], 'a person\'s cordon stays');
 });
 
@@ -80,10 +86,13 @@ test('a lost node explains a short volume, a waiting app and a pod held to it, a
   const pinned = (name, values, more = {}) => ({ metadata: { name, namespace: 'n' }, spec: { affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: HOST, operator: 'In', values }] }] } } }, ...more } });
   const pods = [pinned('only-b', ['b']), pinned('a-or-b', ['a', 'b']), pinned('placed', ['b'], { nodeName: 'b' }), { metadata: { name: 'chosen', namespace: 'n' }, spec: { nodeSelector: { [HOST]: 'b' } } }, { metadata: { name: 'free', namespace: 'n' }, spec: {} }];
   const problems = [
-    { key: 'v1', kind: 'Volume', summary: 'Longhorn volume n/x: degraded' },
+    { key: 'v1', kind: 'Volume', summary: 'Longhorn volume n/x: degraded', since: ago(58) },
+    { key: 'v0', kind: 'Volume', summary: 'Longhorn volume n/w: degraded', since: ago(90) },
+    { key: 'v3', kind: 'Volume', summary: 'Longhorn volume n/z: degraded', since: ago(20) },
+    { key: 'v4', kind: 'Volume', summary: 'Longhorn volume n/u: degraded' },
     { key: 'v2', kind: 'Volume', summary: 'Longhorn volume n/y: faulted' },
-    { key: 'a1', kind: 'Application', summary: 'Argo CD app x: Progressing for over 30 minutes, Synced' },
-    { key: 'a2', kind: 'Application', summary: 'Argo CD app y: Degraded, Synced' },
+    { key: 'a1', kind: 'Application', summary: 'Argo CD app x: Progressing for over 30 minutes, Synced', since: ago(55) },
+    { key: 'a2', kind: 'Application', summary: 'Argo CD app y: Degraded, Synced', since: ago(55) },
     ...pods.map(p => ({ key: p.metadata.name, kind: 'Deployment', namespace: 'n', pod: p.metadata.name, summary: 'Pending' })),
     { key: 'd', kind: 'Deployment', namespace: 'n', name: 'web', summary: 'no pod available' },
     { key: 'c', kind: 'Volume', summary: 'x: degraded', under: 'churn/cluster' },

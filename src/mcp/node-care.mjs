@@ -20,12 +20,16 @@ const HOSTNAME = 'kubernetes.io/hostname';
 export const HOLD_MS = 12 * 60 * 60_000;
 // The driver restarts with its node. Not ready for longer than this is stuck.
 const DRIVER_MS = 5 * 60_000;
+// What a lost node breaks shows within this long of its loss. A volume that
+// loses a replica hours later has another reason.
+const AFTERMATH_MS = 15 * 60_000;
+const SLACK_MS = 60_000;
 
 const ready = node => (node.status?.conditions ?? []).some(c => c.type === 'Ready' && c.status === 'True');
 const closing = node => (node.spec?.taints ?? []).some(t => ['NoSchedule', 'NoExecute'].includes(t.effect));
 /** A node an ordinary pod can start on. */
 export const takesPods = node => ready(node) && !node.spec?.unschedulable && !closing(node);
-const closedHere = node => Boolean(node.spec?.unschedulable && node.metadata.annotations?.[CLOSED] === HOLDER);
+const marked = node => node.metadata.annotations?.[CLOSED] === HOLDER;
 
 /** kured's lock as its DaemonSet carries it: who holds it, or null when it is free or has run out. */
 export function lockOf(daemonSet, now) {
@@ -48,47 +52,59 @@ function heldTo(pod) {
   return names.length && names.every(Boolean) ? names.flat() : null;
 }
 
+/** The Longhorn driver's pod on a node, and its Ready condition. */
+function driverOn(node, pods, namespace) {
+  const pod = pods.find(p => p.metadata.namespace === namespace && p.metadata.labels?.app === 'longhorn-csi-plugin' && p.spec?.nodeName === node.metadata.name && !p.metadata.deletionTimestamp);
+  return { pod, state: pod?.status?.conditions?.find(c => c.type === 'Ready') };
+}
+
 /**
  * Nodes that are up and cannot attach volumes: their Longhorn driver has not
  * been ready for five minutes, or crashes. A pod with a volume that lands
  * there hangs in ContainerCreating while another node could take it.
  */
-export function findStuckDrivers({ nodes = [], pods = [] }, now) {
+export function findStuckDrivers({ nodes = [], pods = [], longhornNamespace }, now) {
   return nodes.filter(ready).flatMap(node => {
     const name = node.metadata.name;
-    const driver = pods.find(p => p.metadata.labels?.app === 'longhorn-csi-plugin' && p.spec?.nodeName === name && !p.metadata.deletionTimestamp);
-    const state = driver?.status?.conditions?.find(c => c.type === 'Ready');
+    const { pod, state } = driverOn(node, pods, longhornNamespace);
     if (!state || state.status === 'True') return [];
-    const crashes = (driver.status.containerStatuses ?? []).some(c => c.state?.waiting?.reason === 'CrashLoopBackOff');
+    const crashes = (pod.status.containerStatuses ?? []).some(c => c.state?.waiting?.reason === 'CrashLoopBackOff');
     if (!crashes && !(now - Date.parse(state.lastTransitionTime) > DRIVER_MS)) return [];
     return [{ key: `node/${name}/storage`, kind: 'Node', name, summary: `Node ${name} cannot attach volumes: its Longhorn driver is not ready` }];
   });
 }
 
 /**
- * Marks what a lost node explains: a volume that is a replica short, an app
- * that waits for its pod on that node, and a pod held to nodes that are all
- * down. A Deployment without a pod stays a problem of its own: that is an
+ * Marks what a lost node explains: a volume that became a replica short and
+ * an app that began to wait when the node was lost (`since`), and a pod held
+ * to nodes that are all down. A Deployment without a pod stays a problem of its own: that is an
  * outage someone notices.
  */
 export function underLostNode(problems, { nodes = [], pods = [] }) {
-  const lost = nodes.filter(n => !ready(n)).map(n => n.metadata.name);
-  if (!lost.length) return problems;
-  const under = `node/${lost[0]}/Ready`;
+  const gone = nodes.filter(n => !ready(n));
+  if (!gone.length) return problems;
+  const lost = gone.map(n => n.metadata.name);
+  // The node whose loss came just before, if there is one.
+  const after = p => gone.find(n => {
+    const at = Date.parse(n.status?.conditions?.find(c => c.type === 'Ready')?.lastTransitionTime);
+    const since = Date.parse(p.since);
+    return since >= at - SLACK_MS && since <= at + AFTERMATH_MS;
+  })?.metadata.name;
   const stranded = p => {
     const pod = pods.find(x => x.metadata.namespace === p.namespace && x.metadata.name === p.pod);
     const held = pod && !pod.spec?.nodeName ? heldTo(pod) : null;
-    return Boolean(held?.every(h => lost.includes(h)));
+    return held?.every(h => lost.includes(h)) ? held[0] : undefined;
   };
-  return problems.map(p => (!p.under && (
-    (p.kind === 'Volume' && p.summary.endsWith(': degraded'))
-    || (p.kind === 'Application' && p.summary.includes(': Progressing '))
-    || (p.pod && stranded(p))
-  ) ? { ...p, under } : p));
+  return problems.map(p => {
+    if (p.under) return p;
+    const waits = (p.kind === 'Volume' && p.summary.endsWith(': degraded')) || (p.kind === 'Application' && p.summary.includes(': Progressing '));
+    const node = waits ? after(p) : p.pod && stranded(p);
+    return node ? { ...p, under: `node/${node}/Ready` } : p;
+  });
 }
 
 /** The remedies for the node problems, and what of our own can be taken back. */
-export function planNodes({ problems, nodes = [], volumes = [], daemonSet, mayClose }, now) {
+export function planNodes({ problems, nodes = [], pods = [], volumes = [], daemonSet, mayClose, longhornNamespace }, now) {
   const lock = lockOf(daemonSet, now);
   const ours = lock?.nodeID === HOLDER;
   // Renewed when half of it is over, and never taken from another holder.
@@ -101,10 +117,13 @@ export function planNodes({ problems, nodes = [], volumes = [], daemonSet, mayCl
     if (p.key.endsWith('/storage') && mayClose && node && !node.spec?.unschedulable && elsewhere) return { ...p, remedy: { action: 'close', node: p.name } };
     return p;
   });
-  const stuck = new Set(problems.filter(p => p.kind === 'Node').map(p => p.name));
-  const settle = mayClose ? nodes.filter(n => closedHere(n) && ready(n) && !stuck.has(n.metadata.name)).map(n => ({ action: 'open', node: n.metadata.name })) : [];
+  // Opened when the driver says it is ready, not merely when it is no problem
+  // yet. A node a person uncordoned loses our mark at once: left on it, the
+  // mark would make the next cordon by hand look like ours.
+  const well = n => ready(n) && driverOn(n, pods, longhornNamespace).state?.status === 'True';
+  const settle = mayClose ? nodes.filter(n => marked(n) && (!n.spec?.unschedulable || well(n))).map(n => ({ action: 'open', node: n.metadata.name })) : [];
   // The next reboot waits for the replicas too, not only for the node.
-  const whole = nodes.every(ready) && !volumes.some(v => ['degraded', 'faulted'].includes(v.status?.robustness));
+  const whole = nodes.every(ready) && !volumes.some(v => v.status?.state === 'faulted' || v.status?.robustness === 'faulted' || (v.status?.state === 'attached' && v.status.robustness !== 'healthy'));
   if (ours && whole) settle.push({ action: 'release' });
   return { problems: planned, settle };
 }
@@ -152,7 +171,7 @@ export function createNodeCare({ api, now, kured, mayClose }) {
     async open({ node }) {
       if (!mayClose) refuse('opening a node is not switched on (CLUSTER_CLOSE_NODES)', 403);
       const target = await api('GET', nodePath(node));
-      if (!closedHere(target)) refuse(`${node} was not closed by the cluster watch`);
+      if (!marked(target)) refuse(`${node} was not closed by the cluster watch`);
       await api('PATCH', nodePath(node), annotate(target, CLOSED, null, { unschedulable: null }), MERGE);
       return { opened: node };
     },

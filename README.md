@@ -721,8 +721,9 @@ refused when no other node takes pods, and the pods that run stay. Once the
 reason is gone, `cluster_health` lists the way back under `settle`:
 `cluster_open_node`, and `cluster_release_reboots` when every node is ready
 and every attached volume has its replicas. Neither undoes what a person
-did. What a lost node explains (a volume a replica short, an app waiting for
-its pod there, a pod held to that node) is marked `under` it. 
+did. What a lost node explains (a volume that lost a replica or an app that began
+to wait within a quarter of an hour of the loss, a pod held to that node) is
+marked `under` it.
 `cluster_logs` and `cluster_events` show why.
 
 What may be read and touched is narrowed by namespace allow lists, and a list
