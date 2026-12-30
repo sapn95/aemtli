@@ -499,6 +499,8 @@ async function mcpCluster() {
       rerunNamespaces: namespaces(env.CLUSTER_RERUN_NAMESPACES),
       // Optional: a log store to search. Without it the tool is not listed.
       logsUrl: env.CLUSTER_LOGS_URL || undefined,
+      kured: env.CLUSTER_KURED || undefined,
+      mayClose: env.CLUSTER_CLOSE_NODES === 'true',
       logsNamespaceField: env.CLUSTER_LOGS_NAMESPACE_FIELD || undefined,
     })),
   });

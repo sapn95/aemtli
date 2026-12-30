@@ -14,6 +14,11 @@
 //   rerun     a CronJob whose last run failed (a Job from its template)
 //   refresh   an Argo CD application that is out of sync or degraded
 //   resync    an ExternalSecret that is not ready (ESO's force-sync)
+//   hold      a node is lost: kured reboots no other one meanwhile
+//   close     a node that cannot attach volumes: no new pods there
+//
+// The last two are in node-care.mjs, with the way back from each. They are
+// off unless the deployment sets CLUSTER_KURED and CLUSTER_CLOSE_NODES.
 //
 // What only shows over time is judged over time: an app that stays degraded,
 // a Deployment that stays unavailable, and pods that are replaced again and
@@ -40,6 +45,7 @@ import { request as httpRequest } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { runsBetween } from '../web/cron.mjs';
 import { redact } from '../redact.mjs';
+import { createNodeCare, findStuckDrivers, planNodes, underLostNode } from './node-care.mjs';
 
 const SA = '/var/run/secrets/kubernetes.io/serviceaccount';
 const NAME = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
@@ -744,9 +750,16 @@ export function createCluster({
   // carry their namespace in. Without the address there is no search.
   logsUrl,
   logsNamespaceField = 'namespace',
+  // kured's DaemonSet as namespace/name, and whether a node may be cordoned.
+  kured,
+  mayClose = false,
 }) {
   const logs = logsUrl ? searchAddress(logsUrl) : null;
   if (logs && !/^[\w.-]{1,100}$/.test(logsNamespaceField)) throw new Error('CLUSTER_LOGS_NAMESPACE_FIELD is not a field name');
+  const [kuredNamespace, kuredName, ...more] = String(kured ?? '').split('/');
+  if (kured && (more.length || !NAME.test(kuredNamespace) || !NAME.test(kuredName ?? ''))) throw new Error('CLUSTER_KURED is a DaemonSet as namespace/name');
+  const kuredPath = kured ? `/apis/apps/v1/namespaces/${kuredNamespace}/daemonsets/${kuredName}` : null;
+  const care = createNodeCare({ api, now, kured: kuredPath, mayClose });
   /** The namespace, if `allowed` names it; an error that says which list it is missing from otherwise. */
   const within = (allowed, namespace, what) => {
     name(namespace, 'namespace');
@@ -800,7 +813,7 @@ export function createCluster({
       // Longhorn is read in its own namespace only: that is all the role
       // grants, and where Longhorn keeps its objects.
       const longhorn = `/apis/longhorn.io/v1beta2/namespaces/${name(longhornNamespace, 'namespace')}`;
-      const [apps, deployments, replicaSets, pods, cronJobs, jobs, nodes, externalSecrets, volumes, backups, looked] = await Promise.all([
+      const [apps, deployments, replicaSets, pods, cronJobs, jobs, nodes, externalSecrets, volumes, backups, daemonSet, looked] = await Promise.all([
         optional('/apis/argoproj.io/v1alpha1/applications'),
         list('/apis/apps/v1/deployments'),
         list('/apis/apps/v1/replicasets'),
@@ -811,16 +824,22 @@ export function createCluster({
         optional('/apis/external-secrets.io/v1/externalsecrets'),
         optional(`${longhorn}/volumes`),
         optional(`${longhorn}/backups`),
+        // A cluster without kured has no reboots to hold.
+        kuredPath ? api('GET', kuredPath).catch(err => (/: 404 /.test(err.message) ? undefined : Promise.reject(err))) : undefined,
         Promise.all(probes.map(probe)),
       ]);
       const at = now().getTime();
       const churn = findChurn({ pods, replicaSets }, seen, at);
-      const problems = [
+      const found = [
         ...underChurn(findProblems({ apps, deployments, replicaSets, pods, cronJobs, jobs, nodes, externalSecrets, volumes, backups, probes: looked }, at), churn),
+        ...findStuckDrivers({ nodes, pods }, at),
         ...churn.problems,
       ];
+      const { problems, settle } = planNodes({ problems: underLostNode(found, { nodes, pods }), nodes, volumes, daemonSet, mayClose }, at);
       return {
         problems,
+        // Handgrips of ours whose reason is gone, to be taken back.
+        settle,
         // Next to the problems, and none of them: the watch pushes every
         // problem, and a container that was killed may be running well again.
         outOfMemory: findOutOfMemory({ pods, replicaSets, jobs }, at),
@@ -961,6 +980,23 @@ export function createCluster({
       await api('PATCH', `/apis/external-secrets.io/v1/namespaces/${within(healNamespaces, namespace, 'a resync')}/externalsecrets/${name(externalsecret, 'externalsecret')}`, { metadata: { annotations: { 'force-sync': String(now().getTime()) } } }, 'application/merge-patch+json');
       return { resynced: `${namespace}/${externalsecret}` };
     },
+
+    /** Keeps kured from rebooting nodes, for twelve hours unless it is asked again. */
+    hold: () => care.hold(),
+    /** Lets kured reboot again, if the hold is ours. */
+    release: () => care.release(),
+    /** Cordons a node; the pods on it keep running. */
+    async close({ node }) {
+      // async, so a bad name is a rejection here too.
+      const done = await care.close({ node: name(node, 'node') });
+      return done;
+    },
+    /** Uncordons a node that `close` cordoned. */
+    async open({ node }) {
+      // async, so a bad name is a rejection here too.
+      const done = await care.open({ node: name(node, 'node') });
+      return done;
+    },
   };
 }
 
@@ -972,7 +1008,7 @@ export function clusterTools(cluster) {
   const read = { readOnlyHint: true };
   const heal = { readOnlyHint: false, destructiveHint: false, idempotentHint: false };
   return [
-    { name: 'cluster_health', description: 'What is wrong in the cluster now: Argo CD apps that stay degraded or progressing, or are out of sync, pods that crash or cannot start, workloads whose pods keep being replaced (churn), CronJobs whose last run failed (with "reason", why Kubernetes gave up on the Job, such as DeadlineExceeded, BackoffLimitExceeded or PodFailurePolicy) or that missed their runs, nodes under pressure or fewer than three etcd members ready, ExternalSecrets not ready, Longhorn volumes degraded or faulted or without a backup in 36 hours, addresses in CLUSTER_PROBES that do not answer (one marked optional with a leading ? may stay silent, but not answer with a 5xx). Each problem has a stable key and, where one may help, a remedy (restart, rerun, refresh, resync). The answer carries "seen": hand it back with the next call, and pods replaced between the two are counted. It also lists the containers that were killed for memory in the last 24 hours ("outOfMemory": owner, pod, container, when and how many restarts, the newest kill of each, newest first, at most 20). Those are no problems: the container may be running well again.', inputSchema: obj({ seen: { type: 'object', description: 'The "seen" of the last answer.' } }), annotations: read, run: a => cluster.health(a) },
+    { name: 'cluster_health', description: 'What is wrong in the cluster now: Argo CD apps that stay degraded or progressing, or are out of sync, pods that crash or cannot start, workloads whose pods keep being replaced (churn), CronJobs whose last run failed (with "reason", why Kubernetes gave up on the Job, such as DeadlineExceeded, BackoffLimitExceeded or PodFailurePolicy) or that missed their runs, nodes under pressure or fewer than three etcd members ready, ExternalSecrets not ready, nodes that cannot attach volumes, Longhorn volumes degraded or faulted or without a backup in 36 hours, addresses in CLUSTER_PROBES that do not answer (one marked optional with a leading ? may stay silent, but not answer with a 5xx). Each problem has a stable key and, where one may help, a remedy (restart, rerun, refresh, resync, hold, close). "under" names the problem that explains another. "settle" lists holds and closed nodes whose reason is gone (release, open). The answer carries "seen": hand it back with the next call, and pods replaced between the two are counted. It also lists the containers that were killed for memory in the last 24 hours ("outOfMemory": owner, pod, container, when and how many restarts, the newest kill of each, newest first, at most 20). Those are no problems: the container may be running well again.', inputSchema: obj({ seen: { type: 'object', description: 'The "seen" of the last answer.' } }), annotations: read, run: a => cluster.health(a) },
     { name: 'cluster_logs', description: 'The last lines of a pod\'s log, or of the newest pod of a Job or Deployment. previous: the container before its last restart. Tokens and passwords are blanked.', inputSchema: obj({ namespace: NS, pod: { type: 'string' }, job: { type: 'string' }, deployment: { type: 'string' }, container: { type: 'string' }, previous: { type: 'boolean' }, lines: { type: 'integer', minimum: 1, maximum: 500 } }, ['namespace']), annotations: read, run: a => cluster.logs(a) },
     { name: 'cluster_events', description: 'The warnings Kubernetes noted in a namespace, newest first, optionally for one object by name.', inputSchema: obj({ namespace: NS, name: { type: 'string' } }, ['namespace']), annotations: read, run: a => cluster.events(a) },
     // Only where a log store is set up (CLUSTER_LOGS_URL).
@@ -987,5 +1023,9 @@ export function clusterTools(cluster) {
     { name: 'cluster_rerun', description: 'Starts a CronJob\'s Job now, from its template.', inputSchema: obj({ namespace: NS, cronjob: { type: 'string' } }, ['namespace', 'cronjob']), annotations: heal, run: a => cluster.rerun(a) },
     { name: 'cluster_refresh', description: 'Asks Argo CD to compare an application with git again.', inputSchema: obj({ namespace: { type: 'string', description: 'Where the Application lives; argocd when left out.' }, app: { type: 'string' } }, ['app']), annotations: heal, run: a => cluster.refresh(a) },
     { name: 'cluster_resync', description: 'Asks the External Secrets Operator to fetch an ExternalSecret again.', inputSchema: obj({ namespace: NS, externalsecret: { type: 'string' } }, ['namespace', 'externalsecret']), annotations: heal, run: a => cluster.resync(a) },
+    { name: 'cluster_hold_reboots', description: 'Keeps kured from rebooting nodes for twelve hours, by taking its lock. Refused while another holds it.', inputSchema: obj({}), annotations: heal, run: () => cluster.hold() },
+    { name: 'cluster_release_reboots', description: 'Lets kured reboot nodes again. Only for a hold of cluster_hold_reboots.', inputSchema: obj({}), annotations: heal, run: () => cluster.release() },
+    { name: 'cluster_close_node', description: 'Cordons a node: no new pods start there, the running ones stay. Refused when no other node takes pods.', inputSchema: obj({ node: { type: 'string' } }, ['node']), annotations: heal, run: a => cluster.close(a) },
+    { name: 'cluster_open_node', description: 'Uncordons a node. Only for one that cluster_close_node cordoned.', inputSchema: obj({ node: { type: 'string' } }, ['node']), annotations: heal, run: a => cluster.open(a) },
   ];
 }
