@@ -140,6 +140,21 @@ function runIds(dataDir, recipe) {
   }
 }
 
+/**
+ * When the newest run of a recipe began, in milliseconds, or null if none
+ * did. Read off the directory's name, so a run whose record is broken counts.
+ * Throws when the runs cannot be read, also when there is no runs directory
+ * at all: it is the volume's mount point, so without it nobody knows what ran.
+ */
+export function newestRunAt(dataDir, recipe) {
+  if (!RECIPE_NAME.test(recipe)) throw new Error(`not a recipe name: ${recipe}`);
+  if (!readdirSync(join(dataDir, 'runs')).includes(recipe)) return null;
+  const newest = readdirSync(join(dataDir, 'runs', recipe)).filter(id => RUN_ID.test(id)).sort().at(-1);
+  if (!newest) return null;
+  const [, y, mo, d, h, mi, s] = newest.match(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z/).map(Number);
+  return Date.UTC(y, mo - 1, d, h, mi, s);
+}
+
 /** The newest `limit` runs of a recipe, each as its run.json. */
 export function listRuns(dataDir, recipe, limit = 20) {
   return runIds(dataDir, recipe)
