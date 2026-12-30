@@ -708,7 +708,22 @@ Where a handgrip may help, the problem names it, and a tool does it:
 starts a failed CronJob's Job again, `cluster_refresh` asks Argo CD to
 compare an application with git again, and `cluster_resync` asks ESO to
 fetch an ExternalSecret again. etcd and Longhorn problems have no handgrip:
-they need a person. `cluster_logs` and `cluster_events` show why.
+they need a person.
+
+Two more are for a lost node, and are off unless they are set up.
+`cluster_hold_reboots` takes kured's lock (`CLUSTER_KURED`), so that the
+nightly OS reboot does not take a second node. The hold runs out after
+twelve hours unless it is renewed, and it is never taken from another
+holder. `cluster_close_node` (`CLUSTER_CLOSE_NODES`) cordons a node that is
+up but cannot attach volumes, because its Longhorn driver has been down for
+five minutes. Pods that are replaced then start on another node. It is
+refused when no other node takes pods, and the pods that run stay. Once the
+reason is gone, `cluster_health` lists the way back under `settle`:
+`cluster_open_node`, and `cluster_release_reboots` when every node is ready
+and every attached volume has its replicas. Neither undoes what a person
+did. What a lost node explains (a volume a replica short, an app waiting for
+its pod there, a pod held to that node) is marked `under` it. 
+`cluster_logs` and `cluster_events` show why.
 
 What may be read and touched is narrowed by namespace allow lists, and a list
 left out allows nothing: logs and events only where `CLUSTER_LOG_NAMESPACES`
@@ -1096,7 +1111,11 @@ look at, a leading `?` for one that may stay silent), and
 `CLUSTER_RERUN_NAMESPACES`. All are comma-separated. Optional:
 `CLUSTER_LOGS_URL`, the address of a log store for `cluster_logs_search`
 (`http://victorialogs.logs.svc:9428`), and `CLUSTER_LOGS_NAMESPACE_FIELD`
-(`namespace`), the field its lines carry their namespace in.
+(`namespace`), the field its lines carry their namespace in;
+`CLUSTER_KURED`, kured's DaemonSet as `namespace/name`, which the account
+must then be able to patch; and `CLUSTER_CLOSE_NODES=true`, for which it
+must be able to patch nodes. RBAC cannot narrow either to one annotation or
+to the cordon, so pair them with an admission policy that does.
 
 `aemtli model-proxy`: `MODEL_UPSTREAM` (`https://api.anthropic.com`),
 `MODEL_AUTH_HEADER` (`x-api-key`; `authorization` for OpenAI-style APIs),

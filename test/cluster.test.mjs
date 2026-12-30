@@ -369,10 +369,10 @@ test('the tools: names, which only read, and that each calls its method', async 
   const seen = [];
   const cluster = new Proxy({}, { get: (_, m) => async a => { seen.push([m, a]); return { m }; } });
   const tools = clusterTools(cluster);
-  assert.deepEqual(tools.map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events', 'cluster_logs_search', 'cluster_restart', 'cluster_rerun', 'cluster_refresh', 'cluster_resync']);
+  assert.deepEqual(tools.map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events', 'cluster_logs_search', 'cluster_restart', 'cluster_rerun', 'cluster_refresh', 'cluster_resync', 'cluster_hold_reboots', 'cluster_release_reboots', 'cluster_close_node', 'cluster_open_node']);
   assert.deepEqual(tools.filter(t => t.annotations.readOnlyHint).map(t => t.name), ['cluster_health', 'cluster_logs', 'cluster_events', 'cluster_logs_search']);
   for (const t of tools) await t.run({ namespace: 'n' });
-  assert.deepEqual(seen.map(([m]) => m), ['health', 'logs', 'events', 'search', 'restart', 'rerun', 'refresh', 'resync']);
+  assert.deepEqual(seen.map(([m]) => m), ['health', 'logs', 'events', 'search', 'restart', 'rerun', 'refresh', 'resync', 'hold', 'release', 'close', 'open']);
   // What the caller hands back to cluster_health reaches it.
   assert.deepEqual(seen[0][1], { namespace: 'n' });
   assert.equal(tools[0].inputSchema.properties.seen.type, 'object');
@@ -1068,7 +1068,7 @@ test('health lists what was killed for memory next to the problems, and makes no
   ]);
   // The tool hands the list out with the rest, and says what it is.
   const tool = clusterTools(cluster).find(t => t.name === 'cluster_health');
-  assert.deepEqual(Object.keys(await tool.run({})), ['problems', 'outOfMemory', 'looked', 'seen']);
+  assert.deepEqual(Object.keys(await tool.run({})), ['problems', 'settle', 'outOfMemory', 'looked', 'seen']);
   assert.match(tool.description, /"outOfMemory"/);
   assert.match(tool.description, /"reason"/);
 });
