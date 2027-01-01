@@ -729,9 +729,13 @@ refused when no other node takes pods, and the pods that run stay. Once the
 reason is gone, `cluster_health` lists the way back under `settle`:
 `cluster_open_node`, and `cluster_release_reboots` when every node is ready
 and every attached volume has its replicas. Neither undoes what a person
-did. What a lost node explains (a volume that lost a replica or an app that began
-to wait within a quarter of an hour of the loss, a pod held to that node) is
-marked `under` it.
+did. What a lost node explains is marked `under` it: a volume that lost a
+replica or an app that began to wait within a quarter of an hour of the loss,
+a pod held to that node, an app that is short of such pods alone, and the
+address of a Service whose Deployment waits like that (the two have to carry
+the same name). An app that differs from git is never marked. A pod that is
+being deleted on a lost node is not reported: it stays listed until the node
+is back, and the pod that replaces it is judged on its own.
 `cluster_logs` and `cluster_events` show why.
 
 What may be read and touched is narrowed by namespace allow lists, and a list

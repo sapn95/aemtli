@@ -491,8 +491,14 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
   // Pods that crash or cannot start, grouped by what owns them, so ten pods
   // of one Deployment are one problem.
   const byOwner = new Map();
+  const lost = new Set(nodes.filter(n => condition(n, 'Ready')?.status !== 'True').map(n => n.metadata.name));
   for (const pod of pods) {
     if (['Succeeded', 'Failed'].includes(pod.status?.phase)) continue;
+    // A pod that is being deleted on a lost node stays listed until that node
+    // is back, because nothing there confirms its end. The node is reported
+    // itself, and the pod that replaces this one is judged on its own. On
+    // 2026-12-31 twelve Deployments that ran well were reported for such pods.
+    if (pod.metadata.deletionTimestamp && lost.has(pod.spec?.nodeName)) continue;
     const owner = ownerOf(pod, replicaSets);
     // A Job's pods are judged by their CronJob below.
     if (owner.kind === 'Job') continue;
@@ -515,7 +521,8 @@ export function findProblems({ apps = [], deployments = [], replicaSets = [], po
 
   for (const dep of deployments) {
     const want = dep.spec?.replicas ?? 1;
-    if (want === 0) continue;
+    // One that is being deleted is meant to have no pods.
+    if (want === 0 || dep.metadata.deletionTimestamp) continue;
     const available = condition(dep, 'Available');
     const key = `deployment/${dep.metadata.namespace}/${dep.metadata.name}`;
     // Kubernetes calls a Deployment unavailable (Available=False) when it
@@ -835,7 +842,7 @@ export function createCluster({
         ...findStuckDrivers({ nodes, pods, longhornNamespace }, at),
         ...churn.problems,
       ];
-      const { problems, settle } = planNodes({ problems: underLostNode(found, { nodes, pods }), nodes, pods, volumes, daemonSet, mayClose, longhornNamespace }, at);
+      const { problems, settle } = planNodes({ problems: underLostNode(found, { nodes, pods, deployments, apps, ownerOf: pod => ownerOf(pod, replicaSets) }), nodes, pods, volumes, daemonSet, mayClose, longhornNamespace }, at);
       return {
         problems,
         // Handgrips of ours whose reason is gone, to be taken back.

@@ -103,6 +103,75 @@ test('a lost node explains a short volume, a waiting app and a pod held to it, a
   assert.equal(underLostNode(problems, { nodes: [node('a')], pods }), problems, 'no node is lost');
 });
 
+test('an app waits for a lost node when each pod it is short of was there or is held there, whenever it began', () => {
+  const nodes = [node('a'), node('b', { up: false })];
+  const isReady = { conditions: [{ type: 'Ready', status: 'True' }] };
+  const pod = (name, owner, spec, status = {}) => ({ metadata: { name, namespace: 'n', owner }, spec, status });
+  const held = { nodeSelector: { [HOST]: 'b' } };
+  const app = (name, kinds, sync = 'Synced') => ({ metadata: { name, namespace: 'argocd' }, status: { sync: { status: sync }, resources: kinds.map(([kind, of]) => ({ kind, namespace: 'n', name: of })) } });
+  const going = p => ({ ...p, metadata: { ...p.metadata, deletionTimestamp: ago(30) } });
+  const late = { name: 'late', owner: { kind: 'Deployment', name: 'late' } };
+  const pods = [
+    // A DaemonSet: its pod on the lost node still says Running, and Ready from before.
+    pod('set-a', { kind: 'DaemonSet', name: 'set' }, { nodeName: 'a' }, isReady),
+    pod('set-b', { kind: 'DaemonSet', name: 'set' }, { nodeName: 'b' }, isReady),
+    pod('late-1', late.owner, held),
+    pod('mixed-1', { kind: 'Deployment', name: 'mixed' }, held),
+    pod('mixed-2', { kind: 'Deployment', name: 'mixed' }, { nodeName: 'a' }),
+    pod('free-1', { kind: 'Deployment', name: 'free' }, {}),
+    // Pods that have ended are no pods an app is short of.
+    pod('late-0', late.owner, { nodeName: 'a' }, { phase: 'Failed' }),
+    pod('good-0', { kind: 'Deployment', name: 'good' }, { nodeName: 'b' }, { phase: 'Succeeded' }),
+    pod('good-1', { kind: 'Deployment', name: 'good' }, { nodeName: 'a' }, isReady),
+    // Replaced: the old pod hangs on the lost node and the new one runs.
+    going(pod('moved-0', { kind: 'Deployment', name: 'moved' }, { nodeName: 'b' })),
+    pod('moved-1', { kind: 'Deployment', name: 'moved' }, { nodeName: 'a' }, isReady),
+    // A StatefulSet makes no new pod before the old one is gone.
+    going(pod('kept-0', { kind: 'StatefulSet', name: 'kept' }, { nodeName: 'b' })),
+    { metadata: { name: 'bare', namespace: 'n' }, spec: {}, status: {} },
+  ];
+  const overdue = { conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded' }] };
+  const deployment = (name, status, replicas) => ({ metadata: { name, namespace: 'n' }, spec: { replicas }, status });
+  const deployments = [
+    deployment('late', overdue), deployment('free', overdue), deployment('good', { readyReplicas: 1 }, 1), deployment('moved', { readyReplicas: 1 }, 1),
+    // It wants a pod, and a quota lets none be made.
+    deployment('unmade', {}, 1),
+  ];
+  const apps = [
+    app('set', [['DaemonSet', 'set']]), app('late', [['Deployment', 'late']]), app('mixed', [['Deployment', 'mixed']]), app('free', [['Deployment', 'free']]),
+    app('good', [['Deployment', 'good']]), app('drifted', [['Deployment', 'late']], 'OutOfSync'), app('chores', [['DaemonSet', 'set'], ['CronJob', 'x']]),
+    app('moved', [['Deployment', 'moved']]), app('kept', [['StatefulSet', 'kept']]), app('unmade', [['Deployment', 'late'], ['Deployment', 'unmade']]), app('both', [['Deployment', 'late'], ['Deployment', 'good']]),
+  ];
+  const problem = (name, health, since = ago(10)) => ({ key: `${name}/${health}`, kind: 'Application', namespace: 'argocd', name, summary: `Argo CD app ${name}: ${health === 'Progressing' ? 'Progressing for over 30 minutes' : health}, ${apps.find(a => a.metadata.name === name)?.status.sync.status ?? 'Synced'}`, since });
+  const problems = [
+    ...['set', 'late', 'mixed', 'free', 'good', 'drifted', 'unknown', 'moved', 'kept', 'unmade', 'both'].map(name => problem(name, 'Progressing')),
+    // It differs from git, and that is said also when it began with the loss.
+    { ...problem('drifted', 'Progressing', ago(55)), key: 'drifted/early' },
+    // Degraded: explained by a Deployment past its deadline, by nothing else.
+    problem('late', 'Degraded'), problem('free', 'Degraded'), problem('chores', 'Degraded'), problem('late', 'Missing'),
+  ];
+  const under = underLostNode(problems, { nodes, pods, deployments, apps, ownerOf: p => p.metadata.owner ?? null });
+  assert.deepEqual(under.filter(p => p.under).map(p => [p.key, p.under]), ['set/Progressing', 'late/Progressing', 'kept/Progressing', 'both/Progressing', 'late/Degraded'].map(key => [key, 'node/b/Ready']));
+});
+
+test('the address of a Service is explained with the Deployment of its name, and with no other', () => {
+  const nodes = [node('a'), node('b', { up: false })];
+  const pods = [{ metadata: { name: 'llm-1', namespace: 'llm' }, spec: { nodeSelector: { [HOST]: 'b' } } }, { metadata: { name: 'web-1', namespace: 'web' }, spec: {} }];
+  const probe = name => ({ key: `probe/${name}`, kind: 'Probe', name, summary: `${name}: ECONNREFUSED` });
+  const addresses = ['http://llm.llm.svc.cluster.local:8080/healthz', 'http://llm.llm.svc', 'http://llm.other.svc:8080/', 'http://other.llm.svc/', 'http://web.web.svc:80/', 'https://llm.llm.example.com/', 'no address'];
+  const problems = [
+    ...addresses.map(probe),
+    { key: 'd1', kind: 'Deployment', namespace: 'llm', name: 'llm', pod: 'llm-1', summary: 'Pending' },
+    { key: 'd2', kind: 'Deployment', namespace: 'web', name: 'web', pod: 'web-1', summary: 'Pending' },
+    probe('http://busy.busy.svc/'),
+    { key: 'd3', kind: 'Deployment', namespace: 'busy', name: 'busy', summary: 'Pending', under: 'churn/cluster' },
+  ];
+  const marked = underLostNode(problems, { nodes, pods });
+  assert.equal(marked.find(p => p.name === 'http://busy.busy.svc/').under, undefined, 'churn explains the Deployment, not the address');
+  const under = marked.filter(p => p.under?.startsWith('node/')).map(p => p.key);
+  assert.deepEqual(under, [`probe/${addresses[0]}`, `probe/${addresses[1]}`, 'd1']);
+});
+
 test('the four writes carry the version they read, and refuse what is not theirs', async () => {
   const world = { ds: FREE, nodes: [node('a'), node('b')] };
   const asked = [];
@@ -163,4 +232,30 @@ test('health reads kured\'s DaemonSet, plans the hold, and does without kured wh
   answers['/api/v1/nodes'] = { items: [node('a'), node('b')] };
   answers['/apis/apps/v1/namespaces/kured/daemonsets/kured'] = lock(HOLDER);
   assert.deepEqual((await cluster.health()).settle, [{ action: 'release' }]);
+});
+
+test('a pod that cannot finish its deletion on a lost node is no problem of its Deployment; its replacement is judged', async () => {
+  const going = (name, set, nodeName, phase = 'Pending') => ({ metadata: { name, namespace: 'n', creationTimestamp: ago(90), deletionTimestamp: ago(50), ownerReferences: [{ kind: 'ReplicaSet', name: set, controller: true }] }, spec: { nodeName }, status: { phase } });
+  const fresh = (name, set, phase) => ({ metadata: { name, namespace: 'n', creationTimestamp: ago(50), ownerReferences: [{ kind: 'ReplicaSet', name: set, controller: true }] }, spec: phase === 'Running' ? { nodeName: 'a' } : {}, status: { phase } });
+  const names = ['well', 'short', 'slow', 'gone', 'held'];
+  const down = { conditions: [{ type: 'Available', status: 'False', lastTransitionTime: ago(50) }] };
+  const lists = {
+    '/apis/apps/v1/deployments': names.map(name => ({ metadata: { name, namespace: 'n', ...(name === 'gone' ? { deletionTimestamp: ago(50) } : {}) }, spec: { replicas: 1 }, status: name === 'well' ? {} : name === 'held' ? { conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded' }] } : down })),
+    '/apis/apps/v1/replicasets': names.map(name => ({ metadata: { name: `${name}-1`, namespace: 'n', creationTimestamp: ago(900), ownerReferences: [{ kind: 'Deployment', name }] } })),
+    '/api/v1/pods': [
+      going('well-old', 'well-1', 'b'), fresh('well-new', 'well-1', 'Running'),
+      // The first pod of a workload speaks for it: here it must be the new one.
+      going('short-old', 'short-1', 'b'), fresh('short-new', 'short-1', 'Pending'),
+      // On a node that is up, a deletion that hangs is a problem.
+      going('slow-old', 'slow-1', 'a'),
+      going('gone-old', 'gone-1', 'b'),
+      { ...fresh('held-new', 'held-1', 'Pending'), spec: { nodeSelector: { [HOST]: 'b' } } },
+    ],
+    '/apis/argoproj.io/v1alpha1/applications': [{ metadata: { name: 'held', namespace: 'argocd' }, status: { health: { status: 'Degraded', lastTransitionTime: ago(40) }, sync: { status: 'Synced' }, resources: [{ kind: 'Deployment', namespace: 'n', name: 'held' }] } }],
+    '/api/v1/nodes': [node('a'), node('b', { up: false })],
+  };
+  const cluster = createCluster({ api: async (method, path) => ({ items: lists[path] ?? [] }), now: () => new Date(NOW) });
+  const { problems } = await cluster.health();
+  assert.deepEqual(problems.filter(p => !p.under).map(p => [p.key, p.pod]), [['pod/n/Deployment/short', 'short-new'], ['pod/n/Deployment/slow', 'slow-old'], ['node/b/Ready', undefined]]);
+  assert.deepEqual(problems.filter(p => p.under).map(p => [p.key, p.under]), [['argo/held', 'node/b/Ready'], ['pod/n/Deployment/held', 'node/b/Ready']]);
 });
