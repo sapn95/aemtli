@@ -74,13 +74,21 @@ export function findStuckDrivers({ nodes = [], pods = [], longhornNamespace }, n
   });
 }
 
+/** The name and namespace of the Service an address inside the cluster belongs to, or null. */
+function serviceAt(address) {
+  const match = /^https?:\/\/([^./:]+)\.([^./:]+)\.svc(?:[.:/]|$)/.exec(address ?? '');
+  return match && { name: match[1], namespace: match[2] };
+}
+
 /**
  * Marks what a lost node explains: a volume that became a replica short and
- * an app that began to wait when the node was lost (`since`), and a pod held
- * to nodes that are all down. A Deployment without a pod stays a problem of its own: that is an
- * outage someone notices.
+ * an app that began to wait when the node was lost (`since`), a pod held to
+ * nodes that are all down, an app that waits for such pods alone, whenever it
+ * began to, and the address of a Service whose Deployment waits like that. A
+ * Deployment without a pod stays a problem of its own: that is an outage
+ * someone notices. So does an app that differs from git.
  */
-export function underLostNode(problems, { nodes = [], pods = [] }) {
+export function underLostNode(problems, { nodes = [], pods = [], deployments = [], apps = [], ownerOf = () => null }) {
   const gone = nodes.filter(n => !ready(n));
   if (!gone.length) return problems;
   const lost = gone.map(n => n.metadata.name);
@@ -90,16 +98,54 @@ export function underLostNode(problems, { nodes = [], pods = [] }) {
     const since = Date.parse(p.since);
     return since >= at - SLACK_MS && since <= at + AFTERMATH_MS;
   })?.metadata.name;
-  const stranded = p => {
-    const pod = pods.find(x => x.metadata.namespace === p.namespace && x.metadata.name === p.pod);
+  const strandedPod = pod => {
     const held = pod && !pod.spec?.nodeName ? heldTo(pod) : null;
     return held?.every(h => lost.includes(h)) ? held[0] : undefined;
   };
-  return problems.map(p => {
-    if (p.under) return p;
+  const stranded = p => strandedPod(pods.find(x => x.metadata.namespace === p.namespace && x.metadata.name === p.pod));
+  // The lost node an app waits for: each of its pods that is not ready was on
+  // one or is held to them. One pod that is short for another reason is
+  // enough to leave the app a problem. The time does not matter here: an app
+  // can begin to wait hours after the loss, when its pod is replaced.
+  const waitsFor = p => {
+    const app = apps.find(a => a.metadata.namespace === p.namespace && a.metadata.name === p.name);
+    const owned = new Set((app?.status?.resources ?? []).map(r => `${r.namespace}/${r.kind}/${r.name}`));
+    const own = deployments.filter(d => owned.has(`${d.metadata.namespace}/Deployment/${d.metadata.name}`));
+    // Degraded has many reasons. The one a lost node gives is a Deployment
+    // that waited for its pod past its deadline.
+    const overdue = own.some(d => d.status?.conditions?.some(c => c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded'));
+    if (!p.summary.includes(': Progressing ') && !(p.summary.includes(': Degraded, ') && overdue)) return undefined;
+    // How many pods of each workload a lost node has, and which node.
+    const away = new Map();
+    let node;
+    for (const pod of pods) {
+      const owner = ownerOf(pod);
+      const id = owner && `${pod.metadata.namespace}/${owner.kind}/${owner.name}`;
+      if (!owned.has(id) || ['Succeeded', 'Failed'].includes(pod.status?.phase)) continue;
+      // A Deployment has replaced a pod that is being deleted, or cannot: then
+      // the new one is missing. A StatefulSet waits until the old one is gone.
+      if (owner.kind === 'Deployment' && pod.metadata.deletionTimestamp) continue;
+      const at = lost.includes(pod.spec?.nodeName) ? pod.spec.nodeName : ready(pod) ? null : strandedPod(pod);
+      if (at === undefined) return undefined;
+      if (at) away.set(id, (away.get(id) ?? 0) + 1);
+      node ??= at;
+    }
+    // A pod that was never made is in no list. The Deployment's count has it.
+    const unexplained = own.some(d => (d.spec?.replicas ?? 1) - (d.status?.readyReplicas ?? 0) > (away.get(`${d.metadata.namespace}/Deployment/${d.metadata.name}`) ?? 0));
+    return unexplained ? undefined : node ?? undefined;
+  };
+  const explained = problems.map(p => {
+    if (p.under || (p.kind === 'Application' && p.summary.endsWith(', OutOfSync'))) return p;
     const waits = (p.kind === 'Volume' && p.summary.endsWith(': degraded')) || (p.kind === 'Application' && p.summary.includes(': Progressing '));
-    const node = waits ? after(p) : p.pod && stranded(p);
+    const node = (waits && after(p)) || (p.kind === 'Application' ? waitsFor(p) : p.pod && stranded(p));
     return node ? { ...p, under: `node/${node}/Ready` } : p;
+  });
+  // A Service is taken to carry the name of its Deployment; the gateway does
+  // not read Services. Where the names differ, the address stays a problem.
+  return explained.map(p => {
+    const service = p.kind === 'Probe' && !p.under ? serviceAt(p.name) : null;
+    const behind = service && explained.find(d => d.kind === 'Deployment' && d.under?.startsWith('node/') && d.namespace === service.namespace && d.name === service.name);
+    return behind ? { ...p, under: behind.under } : p;
   });
 }
 
