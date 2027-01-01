@@ -14,7 +14,7 @@ labels:
     includeSelectors: false
 images:
   - name: ghcr.io/sapn95/aemtli
-    newTag: 0.29.0
+    newTag: 0.30.0
 resources:
   - namespace.yaml
   - ../base
